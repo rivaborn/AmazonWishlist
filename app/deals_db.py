@@ -60,6 +60,8 @@ __all__ = [
     "update_cover_desc",
     "update_category",
     "unclassified_deals",
+    "set_llm_pending",
+    "llm_pending_deals",
     "UNCATEGORIZED",
 ]
 
@@ -92,7 +94,8 @@ CREATE TABLE IF NOT EXISTS deal (
     stars              REAL,                                   -- Amazon star rating (0-5, e.g. 4.5) captured during verification (NULL when never captured)
     ratings            INTEGER,                                -- Amazon rating count captured during verification (NULL when never captured)
     amazon_categories  TEXT,                                   -- raw Amazon categories (Best Sellers Rank first, then breadcrumb), ' | '-joined
-    category           TEXT                                    -- one app.categorize.CATEGORIES value; NULL = not decided yet
+    category           TEXT,                                   -- one app.categorize.CATEGORIES value; NULL = not decided yet
+    llm_pending_text   TEXT                                    -- page text saved in the tunnel for the host LLM price pass; NULL = nothing pending (never mirrored)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_deal_date_bub ON deal(date, bookbub_url);
 
@@ -143,7 +146,7 @@ def _migrate(conn: sqlite3.Connection, backfill_hidden: bool = False) -> None:
     """
     cols = {r[1] for r in conn.execute("PRAGMA table_info(deal)").fetchall()}
     for col in ("deal_status", "current_price", "verified_at", "cover", "description",
-                "amazon_categories", "category"):
+                "amazon_categories", "category", "llm_pending_text"):
         if col not in cols:
             conn.execute(f"ALTER TABLE deal ADD COLUMN {col} TEXT")
     if "stars" not in cols:
@@ -817,6 +820,32 @@ def update_category(
                      (amazon_categories, row_id))
     if category:
         conn.execute("UPDATE deal SET category = ? WHERE id = ?", (category, row_id))
+
+
+def set_llm_pending(conn: sqlite3.Connection, row_id: int, text: str | None) -> None:
+    """Save (or, with None, clear) the page text a tunnel-side read left for
+    the host-side LLM price pass (the caller commits).
+
+    The verify pass runs inside the VPN namespace, where the LLM gateway is
+    unreachable, so a page whose price selectors missed is recorded
+    ``unknown`` with its text parked here; ``scripts/finish_deals.py`` resolves
+    it once the tunnel is down. Every read writes this column -- a later
+    successful read clears it -- so stale text never outlives its page.
+    """
+    conn.execute("UPDATE deal SET llm_pending_text = ? WHERE id = ?",
+                 (text or None, row_id))
+
+
+def llm_pending_deals(conn: sqlite3.Connection) -> list[dict]:
+    """Rows with page text waiting for the host-side LLM price pass:
+    ``{id, title, deal_price, page_text}`` in row order."""
+    return [
+        {"id": i, "title": t, "deal_price": p, "page_text": x}
+        for i, t, p, x in conn.execute(
+            "SELECT id, title, deal_price, llm_pending_text FROM deal "
+            "WHERE llm_pending_text IS NOT NULL ORDER BY id"
+        )
+    ]
 
 
 def unclassified_deals(conn: sqlite3.Connection, limit: int | None = None,

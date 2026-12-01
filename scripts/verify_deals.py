@@ -305,7 +305,7 @@ def _run(args) -> int:
         which = "recheckable (non-expired)" if args.recheck else "pending"
         print(f"pending: {len(pending)} {which} deals | rotate every {args.rotate_every} books "
               f"| {mode} | jitter {VERIFY_DELAY_MIN:g}-{VERIFY_DELAY_MAX:g}s "
-              f"| LLM: {LLM_MODEL or 'off'}")
+              f"| LLM: {'deferred to host (' + LLM_MODEL + ')' if LLM_MODEL else 'off'}")
 
         # (1) Ensure the VPN egress is up.
         if args.netns:
@@ -347,7 +347,13 @@ def _run(args) -> int:
                 )
                 try:
                     page = ctx.new_page()
-                    result = amazon_price.read_page(page, url, asin=asin)
+                    # defer_llm: never call the LLM gateway from here. This
+                    # pass runs inside the VPN namespace, where the gateway is
+                    # unreachable (a call would hang to LLM_TIMEOUT); a page
+                    # whose selectors miss hands back its text instead, and
+                    # scripts/finish_deals.py resolves it on the host after
+                    # the tunnel is down (bookbub_daily step 3).
+                    result = amazon_price.read_page(page, url, asin=asin, defer_llm=True)
                     # Best-effort capture of the cover + description + star
                     # rating (the BookBub Deals tab shows the cover, a
                     # description tooltip and the rating); never raises — a
@@ -402,13 +408,16 @@ def _run(args) -> int:
                     deals_db.update_rating(conn, deal["id"], stars, ratings)
                 # Category: the rules only (pure, no network -- this pass runs
                 # inside the VPN namespace). An undecided book keeps category
-                # NULL for the host-side LLM fallback (scripts/classify_deals.py,
+                # NULL for the host-side LLM fallback (scripts/finish_deals.py,
                 # bookbub_daily step 3); an empty capture writes nothing.
                 if categories:
                     deals_db.update_category(
                         conn, deal["id"], categorize.join_categories(categories),
                         categorize.classify_from_amazon(categories),
                     )
+                # Park (or clear) the page text for the host-side LLM price
+                # pass: set when the selectors missed, NULL otherwise.
+                deals_db.set_llm_pending(conn, deal["id"], result.page_text)
                 conn.commit()
                 summary[status] += 1
                 processed += 1

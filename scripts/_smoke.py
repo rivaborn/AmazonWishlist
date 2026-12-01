@@ -560,6 +560,73 @@ def _check_categories() -> None:
         config.DEALS_DB, config.DEALS_COVERS_DIR = prev_db, prev_covers
 
 
+def _check_deferred_llm_prices() -> None:
+    """Tunnel-side reads park page text; the host pass resolves it afterwards.
+
+    The verify pass runs inside the VPN namespace and must never call the LLM
+    gateway; a page whose selectors missed is recorded unknown with its text
+    parked, and scripts/finish_deals.py finishes it once the tunnel is down.
+    """
+    import importlib.util
+    from types import SimpleNamespace
+
+    from app import amazon_price, deals_db, sync as sync_mod
+
+    # No model -> no gateway call at all.
+    assert amazon_price.llm_price_from_text("Price $4.99", None) is None
+    assert amazon_price.llm_price_from_text("   ", "batch") is None
+
+    db_path = _tmp / "deals-llm.db"
+    deals = [SimpleNamespace(url=f"https://www.bookbub.com/l/{n}", title=f"Book {n}",
+                             author=f"W {n}", price="$1.99", original_price="$9.99",
+                             amazon_url=f"https://www.amazon.com/dp/B0LLM0000{n}")
+             for n in (1, 2, 3, 4)]
+    deals_db.store_deals(deals, "20260901", deals_path=db_path,
+                         grimmory_path=_tmp / "no-such-grimmory.db")
+    conn = deals_db.connect(db_path)
+    try:
+        deals_db.ensure_schema(conn)
+        ids = [r[0] for r in conn.execute("SELECT id FROM deal ORDER BY id")]
+        for i in ids:  # what the tunnel-side pass records for a selector miss
+            deals_db.mark_verified(conn, i, status=config.DEAL_STATUS_UNKNOWN,
+                                   current_price=None, at="2026-09-01T00:00:00")
+            deals_db.set_llm_pending(conn, i, f"page text {i}")
+        deals_db.set_llm_pending(conn, ids[3], None)  # a later good read clears it
+        conn.commit()
+        assert [d["id"] for d in deals_db.llm_pending_deals(conn)] == ids[:3]
+    finally:
+        conn.close()
+
+    spec = importlib.util.spec_from_file_location(
+        "finish_deals", Path(__file__).resolve().parent / "finish_deals.py")
+    fin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fin)
+    answers = {f"page text {ids[0]}": "$1.99", f"page text {ids[1]}": "$5.99",
+               f"page text {ids[2]}": None}
+    calls = []
+    def fake(text, model):
+        calls.append(model)
+        return answers[text]
+    s = fin.finish_prices(db_path, model="batch", read_price=fake)
+    assert s == {"pending": 3, "resolved": 2, "current": 1, "expired": 1,
+                 "unreadable": 1}, s
+    assert calls == ["batch"] * 3, calls
+    conn = deals_db.connect(db_path)
+    try:
+        st = dict(conn.execute("SELECT id, deal_status FROM deal"))
+        assert [st[i] for i in ids[:3]] == ["current", "expired", "unknown"], st
+        assert deals_db.llm_pending_deals(conn) == [], "parked text not cleared"
+    finally:
+        conn.close()
+    # Nothing pending -> a second run is a no-op and makes no calls.
+    calls.clear()
+    assert fin.finish_prices(db_path, model="batch", read_price=fake)["pending"] == 0
+    assert calls == []
+    # The parked text is local scratch: it never travels to the mirror.
+    assert "llm_pending_text" not in sync_mod.DEAL_COLUMNS
+    print("deferred LLM prices: parked in the tunnel, resolved on the host, then cleared")
+
+
 def _check_owned_progress() -> None:
     """The "Update Owned Books" progress feed: bar arithmetic + activity log.
 
@@ -929,6 +996,7 @@ def main() -> int:
     _check_sync(wid)
     _check_hidden_books()
     _check_categories()
+    _check_deferred_llm_prices()
     _check_owned_matching()
     _check_owned_progress()
 

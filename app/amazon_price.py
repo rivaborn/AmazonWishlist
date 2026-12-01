@@ -58,6 +58,7 @@ __all__ = [
     "build_dp_url",
     "extract_page_meta_html",
     "download_cover",
+    "llm_price_from_text",
 ]
 
 log = logging.getLogger("amazon_price")
@@ -102,13 +103,17 @@ class PriceResult:
     ``price_cents`` is the parsed integer-cents value (``None`` when the price
     could not be read); ``source`` says which stage produced it
     (``'selector'`` | ``'llm'`` | ``None``); ``note`` is a short human-readable
-    reason for a failed/ambiguous read.
+    reason for a failed/ambiguous read. ``page_text`` is set only by a
+    ``defer_llm`` read whose selectors missed: the bounded page text the
+    host-side LLM pass (``scripts/finish_deals.py``) reads the price from once
+    the VPN tunnel is down.
     """
 
     price_text: str | None = None
     price_cents: int | None = None
     source: str | None = None
     note: str = ""
+    page_text: str | None = None
 
 
 def build_dp_url(amazon_url: str | None, asin: str | None = None) -> str | None:
@@ -398,13 +403,31 @@ def _price_from_selectors(page) -> str | None:
     return None
 
 
-def _llm_price(page, model: str) -> str | None:
-    """Ask the local gateway for the page's price; ``None`` on any failure."""
+def _page_text(page) -> str | None:
+    """The page's visible text, capped for the LLM; ``None`` when unreadable/blank."""
     try:
         text = page.inner_text("body")[:_LLM_TEXT_CAP]
     except Exception:
         return None
-    if not text.strip():
+    return text if text.strip() else None
+
+
+def _llm_price(page, model: str) -> str | None:
+    """Ask the local gateway for the page's price; ``None`` on any failure."""
+    text = _page_text(page)
+    if text is None:
+        return None
+    return llm_price_from_text(text, model)
+
+
+def llm_price_from_text(text: str | None, model: str | None) -> str | None:
+    """Ask the local gateway for the price in already-captured page ``text``.
+
+    ``None`` when ``model`` is empty, the text is blank, or on any failure
+    (logged, never raised). Used inline by :func:`read_page` and, for a read
+    that deferred its LLM call, by the host-side ``scripts/finish_deals.py``.
+    """
+    if not model or not (text or "").strip():
         return None
     payload = {
         "model": model,
@@ -435,12 +458,14 @@ def _llm_price(page, model: str) -> str | None:
     return answer
 
 
-def read_page(page, url: str, *, model: str | None = None, asin: str | None = None) -> PriceResult:
+def read_page(page, url: str, *, model: str | None = None, asin: str | None = None,
+              defer_llm: bool = False) -> PriceResult:
     """Read the price from an already-open Playwright ``page`` (no browser mgmt).
 
     ``model`` pins the LLM model (``None`` = use ``LLM_MODEL``). Never raises
     for a page that loads; a failed/ambiguous read returns a result with
-    ``price_text=None`` and a ``note``.
+    ``price_text=None`` and a ``note``. ``defer_llm`` skips the LLM fallback
+    and returns the page text in ``page_text`` instead (see PriceResult).
     """
     label = f"amazon_{asin}" if asin else "amazon_page"
     try:
@@ -469,6 +494,15 @@ def read_page(page, url: str, *, model: str | None = None, asin: str | None = No
             source="selector",
             note="",
         )
+
+    if defer_llm:
+        # The caller cannot reach the LLM gateway right now (the verify pass
+        # runs inside the VPN namespace): hand back the page text instead, for
+        # scripts/finish_deals.py to resolve on the host once the tunnel is
+        # down. The note keeps "no price" so the retry policy still applies.
+        _save_diagnostic(label, url, page.content())
+        return PriceResult(note="no price: selectors empty, LLM deferred to host",
+                           page_text=_page_text(page))
 
     chosen_model = model if model is not None else LLM_MODEL
     if chosen_model:
