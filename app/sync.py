@@ -107,6 +107,10 @@ DEAL_COLUMNS = (
     "description",
     "stars",
     "ratings",
+    # Category (app.categorize): a primary on older code simply omits these
+    # and apply_deals' d.get() stores NULL -- shown as Uncategorized.
+    "amazon_categories",
+    "category",
 )
 
 class SyncRefused(Exception):

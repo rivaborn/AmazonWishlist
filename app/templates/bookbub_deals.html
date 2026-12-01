@@ -2,17 +2,19 @@
 {% block title %}BookBub Deals{% endblock %}
 {% block content %}
 {% from "_sort_header.html" import th with context %}
+{# Carries the active category filter into the other controls' reload URLs. #}
+{% set cat_q = ('&category=' ~ (category|urlencode)) if category else '' %}
 <h2>BookBub Deals</h2>
 <p class="hint">BookBub deals verified live on Amazon right now. Expired, unverified, and hidden deals are not shown. Hiding applies to the <em>book</em>, so it also covers the same book the next time BookBub features it.
   <label class="show-hidden">
     <input type="checkbox" id="show-hidden-cb" {{ 'checked' if show_hidden else '' }}
-           onchange="location.href = '/bookbub-deals?min_stars={{ min_stars }}' + (this.checked ? '&amp;show_hidden=1' : '')">
+           onchange="location.href = '/bookbub-deals?min_stars={{ min_stars }}{{ cat_q }}' + (this.checked ? '&amp;show_hidden=1' : '')">
     Show Hidden
   </label>
   <label class="per-page">
     Per page
     <select id="per-page-select"
-            onchange="location.href = '/bookbub-deals?sort={{ sort }}&amp;dir={{ dir }}{% if show_hidden %}&amp;show_hidden=1{% endif %}&amp;per_page=' + this.value + '&amp;min_stars={{ min_stars }}'">
+            onchange="location.href = '/bookbub-deals?sort={{ sort }}&amp;dir={{ dir }}{% if show_hidden %}&amp;show_hidden=1{% endif %}&amp;per_page=' + this.value + '&amp;min_stars={{ min_stars }}{{ cat_q }}'">
       {% for opt in per_page_options %}
       <option value="{{ opt }}"{% if opt == per_page %} selected{% endif %}>{{ opt }}</option>
       {% endfor %}
@@ -23,9 +25,21 @@
   <label class="per-page min-stars">
     Min rating
     <select id="min-stars-select"
-            onchange="location.href = '/bookbub-deals?sort={{ sort }}&amp;dir={{ dir }}{% if show_hidden %}&amp;show_hidden=1{% endif %}&amp;per_page={{ per_page }}&amp;min_stars=' + this.value">
+            onchange="location.href = '/bookbub-deals?sort={{ sort }}&amp;dir={{ dir }}{% if show_hidden %}&amp;show_hidden=1{% endif %}&amp;per_page={{ per_page }}{{ cat_q }}&amp;min_stars=' + this.value">
       {% for opt in min_stars_options %}
       <option value="{{ opt }}"{% if opt == min_stars %} selected{% endif %}>{{ 'All' if opt == 0 else opt ~ '★+' }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {# Category filter (read-only query param, like Min rating). Lists only the
+     categories present in the unfiltered rows; "All" clears it. #}
+  <label class="per-page category-filter">
+    Category
+    <select id="category-select"
+            onchange="location.href = '/bookbub-deals?sort={{ sort }}&amp;dir={{ dir }}{% if show_hidden %}&amp;show_hidden=1{% endif %}&amp;per_page={{ per_page }}&amp;min_stars={{ min_stars }}' + (this.value ? '&amp;category=' + encodeURIComponent(this.value) : '')">
+      <option value=""{% if not category %} selected{% endif %}>All</option>
+      {% for opt in category_options %}
+      <option value="{{ opt }}"{% if opt == category %} selected{% endif %}>{{ opt }}</option>
       {% endfor %}
     </select>
   </label>
@@ -55,7 +69,7 @@
 </p>
 
 {% if not rows %}
-  <p class="empty">No current BookBub deals. Verify the deals in data/deals.db (scripts/verify_deals.py) and try again.</p>
+  <p class="empty">{% if category %}No current BookBub deals in {{ category }}.{% else %}No current BookBub deals. Verify the deals in data/deals.db (scripts/verify_deals.py) and try again.{% endif %}</p>
 {% else %}
 {% with pager=pagination %}{% include "_pagination.html" %}{% endwith %}
 {# Clickable sort headers, built from the shared `sort_links` map so every
@@ -72,6 +86,7 @@
       {{ th('original', 'Regular price', sort, dir, sort_links) }}
       {{ th('date', 'Date of Deal', sort, dir, sort_links) }}
       {{ th('stars', 'Stars', sort, dir, sort_links) }}
+      {{ th('category', 'Category', sort, dir, sort_links) }}
     </tr>
   </thead>
   <tbody>
@@ -85,6 +100,7 @@
       <td>{{ r.original_price or '—' }}</td>
       <td class="ts">{{ r.date }}</td>
       <td class="stars">{% if r.stars %}{{ r.stars }}★ <span class="rt">({{ '{:,}'.format(r.ratings) if r.ratings else '' }})</span>{% else %}—{% endif %}</td>
+      <td class="category">{{ r.category }}</td>
     </tr>
   {% endfor %}
   </tbody>

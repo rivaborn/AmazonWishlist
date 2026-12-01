@@ -72,7 +72,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app import amazon_price, deals_db, fingerprint as fp, nordvpn  # noqa: E402
+from app import amazon_price, categorize, deals_db, fingerprint as fp, nordvpn  # noqa: E402
 from app.config import (  # noqa: E402
     DEALS_COVERS_DIR,
     DEALS_DB,
@@ -143,14 +143,14 @@ def _transient(result: amazon_price.PriceResult) -> bool:
 
 
 def _capture_page_meta(page, asin: str | None, existing_cover: str | None = None) -> tuple:
-    """Best-effort capture of the book cover, description, star rating and
-    rating count for a loaded page.
+    """Best-effort capture of the book cover, description, star rating,
+    rating count and Amazon category list for a loaded page.
 
     Extracts them from the rendered HTML (pure
     selector parse, see ``amazon_price.extract_page_meta_html``), downloads
     the cover into ``DEALS_COVERS_DIR`` as ``<asin>.<ext>``, and returns
-    ``(cover_filename, description, stars, ratings)`` — each ``None`` when
-    unavailable (block page, missing markup, or a failed download). Never
+    ``(cover_filename, description, stars, ratings, categories)`` — each
+    ``None`` (``categories``: an empty list) when unavailable (block page, missing markup, or a failed download). Never
     raises: a capture miss must never take the run down (the price result is
     what the run depends on).
 
@@ -173,10 +173,11 @@ def _capture_page_meta(page, asin: str | None, existing_cover: str | None = None
         description = (meta.get("description") or "").strip() or None
         stars = (meta.get("stars") or "").strip() or None
         ratings = (meta.get("ratings") or "").strip() or None
-        return cover, description, stars, ratings
+        categories = list(meta.get("categories") or [])
+        return cover, description, stars, ratings, categories
     except Exception as exc:
         log.warning("  cover/description/rating capture failed (best-effort): %s", exc)
-        return None, None, None, None
+        return None, None, None, None, []
 
 
 def _read_with_retries(
@@ -184,18 +185,18 @@ def _read_with_retries(
 ):
     """Call ``read`` for one book, retrying transient failures with backoff.
 
-    ``read`` returns ``(result, cover, description, stars, ratings)``; only the
+    ``read`` returns ``(result, cover, description, stars, ratings, categories)``; only the
     ``result`` drives the retry policy — the metadata captured by the final
     attempt is returned alongside it.
     """
     attempts = 0
     while True:
-        result, cover, description, stars, ratings = read(
+        result, cover, description, stars, ratings, categories = read(
             deal["amazon_url"], fingerprint=f, asin=deal["asin"],
             existing_cover=deal.get("cover"),
         )
         if not _transient(result) or attempts >= VERIFY_MAX_RETRIES:
-            return result, cover, description, stars, ratings
+            return result, cover, description, stars, ratings, categories
         attempts += 1
         summary["retries"] = summary.get("retries", 0) + 1
         log.warning(
@@ -350,14 +351,14 @@ def _run(args) -> int:
                     # Best-effort capture of the cover + description + star
                     # rating (the BookBub Deals tab shows the cover, a
                     # description tooltip and the rating); never raises — a
-                    # miss leaves (None, None, None, None) and the price
+                    # miss leaves (None, None, None, None, []) and the price
                     # result is untouched. If the deal already has a cover
                     # file, it is kept (not re-downloaded/overwritten) — see
                     # _capture_page_meta.
-                    cover, description, stars, ratings = _capture_page_meta(
+                    cover, description, stars, ratings, categories = _capture_page_meta(
                         page, asin, existing_cover=existing_cover
                     )
-                    return result, cover, description, stars, ratings
+                    return result, cover, description, stars, ratings, categories
                 finally:
                     ctx.close()
 
@@ -384,7 +385,8 @@ def _run(args) -> int:
                     f = fp.fresh_fingerprint(last_fp)
                 last_fp = f
 
-                result, cover, description, stars, ratings = _read_with_retries(read, deal, f, summary)
+                result, cover, description, stars, ratings, categories = _read_with_retries(
+                    read, deal, f, summary)
                 status, _cents = deals_db.classify_deal(deal["deal_price"], result.price_text)
                 current_price = result.price_text if status != "unknown" else None
                 deals_db.mark_verified(
@@ -398,6 +400,15 @@ def _run(args) -> int:
                     deals_db.update_cover_desc(conn, deal["id"], cover, description)
                 if stars is not None or ratings is not None:
                     deals_db.update_rating(conn, deal["id"], stars, ratings)
+                # Category: the rules only (pure, no network -- this pass runs
+                # inside the VPN namespace). An undecided book keeps category
+                # NULL for the host-side LLM fallback (scripts/classify_deals.py,
+                # bookbub_daily step 3); an empty capture writes nothing.
+                if categories:
+                    deals_db.update_category(
+                        conn, deal["id"], categorize.join_categories(categories),
+                        categorize.classify_from_amazon(categories),
+                    )
                 conn.commit()
                 summary[status] += 1
                 processed += 1

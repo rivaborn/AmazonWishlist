@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from .. import config, deals_db, services, settings, sync
+from .. import categorize, config, deals_db, services, settings, sync
 from ..pagination import DEFAULT_PER_PAGE, PER_PAGE_MAX, PER_PAGE_MIN, paginate
 
 router = APIRouter()
@@ -87,8 +87,15 @@ NOPRICE_SORT_DEFAULTS = {
 # BookBub Deals tab: all its columns sortable, not just price/date.
 BOOKBUB_SORT_DEFAULTS = {
     "date": "desc", "title": "asc", "author": "asc", "price": "asc",
-    "original": "asc", "stars": "desc",
+    "original": "asc", "stars": "desc", "category": "asc",
 }
+
+
+def _bookbub_category(value: str) -> str:
+    """An incoming ?category= checked against the fixed list (plus
+    Uncategorized); anything else -- including blank -- means "All" ("")."""
+    allowed = (*categorize.CATEGORIES, categorize.UNCATEGORIZED)
+    return value if value in allowed else ""
 
 
 def _sort_dir(sort: str, direction: str, defaults: dict) -> tuple[str, str]:
@@ -179,6 +186,7 @@ def bookbub_deals_page(
     page: int = Query(1, ge=1),
     per_page: int = Query(config.BOOKBUB_PER_PAGE_DEFAULT),
     min_stars: float = Query(config.BOOKBUB_MIN_STARS_DEFAULT),
+    category: str = Query(""),
 ):
     """Live BookBub deals (data/deals.db, deal_status='current').
 
@@ -206,22 +214,34 @@ def bookbub_deals_page(
     rows). Cover size comes from the stored `cover_size` setting
     (Settings tab / the per-page cover-size dropdown, default
     BOOKBUB_COVER_SIZE_DEFAULT) and is applied as a `size-*` class.
+    `?category=<name>` keeps only deals in that category (app.categorize; one
+    of the fixed list, or "Uncategorized" for a deal not yet decided); the
+    dropdown offers only the categories present in the unfiltered rows.
     """
     s, d = _sort_dir(sort, direction, BOOKBUB_SORT_DEFAULTS)
     pp = _bookbub_per_page(per_page)
     ms = _bookbub_min_stars(min_stars)
+    cat = _bookbub_category(category)
     cover_size = settings.get("cover_size", config.BOOKBUB_COVER_SIZE_DEFAULT)
     tooltip_size = settings.get("tooltip_size", config.BOOKBUB_TOOLTIP_SIZE_DEFAULT)
     conn = deals_db.connect(config.DEALS_DB)
     try:
         deals_db.ensure_schema(conn)  # idempotent (adds verification cols if missing)
-        rows = deals_db.sort_deals(
-            deals_db.current_deals(conn, show_hidden=show_hidden, min_stars=ms),
-            sort=s, direction=d,
-        )
+        all_rows = deals_db.current_deals(conn, show_hidden=show_hidden, min_stars=ms)
     finally:
         conn.close()
+    # Filter after the read (not via current_deals(category=)) so the dropdown
+    # can list the categories present in the unfiltered set from the same rows.
+    present = {r["category"] for r in all_rows}
+    category_options = [c for c in (*categorize.CATEGORIES, categorize.UNCATEGORIZED)
+                        if c in present or c == cat]
+    rows = deals_db.sort_deals(
+        [r for r in all_rows if not cat or r["category"] == cat],
+        sort=s, direction=d,
+    )
     extra = {"show_hidden": show_hidden, "per_page": pp, "min_stars": ms}
+    if cat:
+        extra["category"] = cat
     pagination = paginate(
         rows,
         page=page,
@@ -245,6 +265,8 @@ def bookbub_deals_page(
                 "per_page_options": config.BOOKBUB_PER_PAGE_OPTIONS,
                 "min_stars": ms,
                 "min_stars_options": config.BOOKBUB_MIN_STARS_OPTIONS,
+                "category": cat,
+                "category_options": category_options,
                 "cover_size": cover_size,
                 "cover_size_options": config.BOOKBUB_COVER_SIZE_OPTIONS,
                 "cover_size_default": config.BOOKBUB_COVER_SIZE_DEFAULT,

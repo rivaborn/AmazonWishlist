@@ -348,6 +348,11 @@ input[type="checkbox"] {
   font-size: var(--fs-xs);
 }
 .show-hidden input { width: var(--sp-2); height: var(--sp-2); }
+/* Category filter: same strip control; its longest option ("Literary &
+   General Fiction") must not wrap the select onto two lines. */
+.category-filter select { max-width: none; }
+/* Category column on the BookBub table: a short genre label, kept on one line. */
+td.category { white-space: nowrap; font-size: var(--fs-xs); }
 
 /* ==========================================================================
    Tables — 3px header rule, 1px row rules, tabular figures

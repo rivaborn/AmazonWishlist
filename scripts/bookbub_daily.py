@@ -413,6 +413,21 @@ def main() -> int:
         finally:
             sys.argv = saved_argv
 
+    # (3) Category fallback, on the HOST. The verify pass stored each deal's
+    #     Amazon categories and applied the keyword rules, but it runs inside
+    #     the VPN namespace where the LLM gateway is unreachable, so any deal
+    #     the rules could not place is finished here (rules again, then the
+    #     optional LLM). Runs whatever the verify exit code was -- rows verified
+    #     before a failure still deserve a category. Best-effort: an error is
+    #     logged and never changes the exit code.
+    try:
+        import classify_deals
+        s = classify_deals.classify_deals(args.db)
+        log.info("categories: %d undecided deal(s) seen, %d by rules, %d by LLM, %d still undecided",
+                 s["seen"], s["rules"], s["llm"], s["none"])
+    except Exception as e:
+        log.warning("category pass failed (continuing): %s", e)
+
     if verify_rc == 0 and not fetch_failed:
         log.info("daily BookBub updater: done for %s", date)
         return 0

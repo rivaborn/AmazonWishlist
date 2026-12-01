@@ -139,6 +139,24 @@ HEADERS = {
 # the price containers above).
 COVER_SELECTORS = ("#landingImage", "#imgBlkFront")
 DESCRIPTION_SELECTORS = ("#bookDescription_feature_div", "#productDescription")
+# Where the "Best Sellers Rank" block lives (detail-bullets layout, then the
+# product-details table layout) and the breadcrumb trail; both feed the deal's
+# category (app.categorize). The `ul.zg_hrsr` sub-list holds the per-category
+# ranks ("#5 in <a>Historical Romance</a>").
+BSR_SELECTORS = (
+    "#detailBulletsWrapper_feature_div",
+    "#detailBullets_feature_div",
+    "#productDetails_detailBullets_sections1",
+    "#prodDetails",
+)
+BREADCRUMB_SELECTOR = "#wayfinding-breadcrumbs_feature_div li a"
+# "#1,234 in Kindle Store (" / "#5 in Historical Romance" -- the name runs to the
+# next "(", "#" or end. Applied to the text AFTER the "Best Sellers Rank" label.
+_BSR_ENTRY_RE = re.compile(r"#\s*[\d,]+\s+in\s+([^#(]+?)\s*(?=\(|#|$)")
+_BSR_LABEL_RE = re.compile(r"Best\s*Sellers\s*Rank", re.IGNORECASE)
+# Text that follows the BSR block in the details list; cut there so the next
+# bullet is never read as a category.
+_BSR_END_RE = re.compile(r"Customer Reviews|Videos|Important information", re.IGNORECASE)
 
 # Image extensions accepted when deriving the cover filename; anything else
 # falls back to .jpg (Amazon serves the cover as JPEG by default).
@@ -157,13 +175,48 @@ def _cover_ext(url: str) -> str:
     return ext if ext in _IMAGE_EXTS else ".jpg"
 
 
+def _extract_categories(tree) -> list[str]:
+    """Amazon's categories for the book, most specific first: the Best Sellers
+    Rank entries in rank order, then the breadcrumb leaf-first. Deduplicated,
+    best-effort (an empty list on any miss)."""
+    out: list[str] = []
+    try:
+        for sel in BSR_SELECTORS:
+            node = tree.css_first(sel)
+            if node is None:
+                continue
+            text = _collapse_ws(node.text(separator=" "))
+            m = _BSR_LABEL_RE.search(text)
+            if not m:
+                continue
+            text = text[m.end():]
+            end = _BSR_END_RE.search(text)
+            if end:
+                text = text[:end.start()]
+            out.extend(e.strip(" :") for e in _BSR_ENTRY_RE.findall(text))
+            break
+        crumbs = [_collapse_ws(a.text()) for a in tree.css(BREADCRUMB_SELECTOR)]
+        out.extend(reversed([c for c in crumbs if c]))
+    except Exception:
+        return []
+    seen: set[str] = set()
+    uniq = []
+    for c in out:
+        if c and c.lower() not in seen:
+            seen.add(c.lower())
+            uniq.append(c)
+    return uniq
+
+
 def extract_page_meta_html(html: str) -> dict:
-    """Parse the book cover URL, description, star rating and rating count out
-    of a rendered Amazon product page (pure — offline-testable against a canned
-    HTML string).
+    """Parse the book cover URL, description, star rating, rating count and
+    Amazon categories out of a rendered Amazon product page (pure —
+    offline-testable against a canned HTML string).
 
     Best-effort: never raises; returns ``{"cover_url": str, "description": str,
-    "stars": str, "ratings": str}`` with empty strings when any is absent. The
+    "stars": str, "ratings": str, "categories": list[str]}`` with empty
+    strings / an empty list when any is absent. ``categories`` is ordered most
+    specific first (see :func:`_extract_categories`). The
     cover prefers the ``data-old-hires`` attribute (full-resolution source) over
     ``src``; the rating comes from the ``#acrPopover`` "X out of 5 stars"
     title and the count from ``#acrCustomerReviewText`` ("1,234 ratings").
@@ -171,7 +224,8 @@ def extract_page_meta_html(html: str) -> dict:
     try:
         tree = HTMLParser(html or "")
     except Exception:
-        return {"cover_url": "", "description": "", "stars": "", "ratings": ""}
+        return {"cover_url": "", "description": "", "stars": "", "ratings": "",
+                "categories": []}
 
     cover_url = ""
     for sel in COVER_SELECTORS:
@@ -209,7 +263,8 @@ def extract_page_meta_html(html: str) -> dict:
         stars, ratings = "", ""
 
     return {"cover_url": cover_url, "description": description,
-            "stars": stars, "ratings": ratings}
+            "stars": stars, "ratings": ratings,
+            "categories": _extract_categories(tree)}
 
 
 def download_cover(

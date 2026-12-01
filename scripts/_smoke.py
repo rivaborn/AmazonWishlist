@@ -415,6 +415,137 @@ def _check_hidden_books() -> None:
         config.DEALS_DB, config.DEALS_COVERS_DIR = prev_db, prev_covers
 
 
+def _check_categories() -> None:
+    """BookBub deal categories: page capture -> rules -> store -> filter ->
+    page -> mirror. No network (the LLM fallback is exercised only for its
+    off/garbage paths)."""
+    from types import SimpleNamespace
+
+    from app import amazon_price, categorize, deals_db, sync as sync_mod
+
+    # ---- capture: Best Sellers Rank first (rank order), then the breadcrumb leaf-first
+    html = """
+    <div id="wayfinding-breadcrumbs_feature_div"><ul>
+      <li><a>Kindle Store</a></li><li><a>Kindle eBooks</a></li>
+      <li><a>Romance</a></li><li><a>Historical</a></li></ul></div>
+    <div id="detailBulletsWrapper_feature_div"><ul>
+      <li><span class="a-text-bold">Print length :</span> 300 pages</li>
+      <li><span class="a-list-item"><span class="a-text-bold">Best Sellers Rank:</span>
+        #1,234 in Kindle Store (<a>See Top 100 in Kindle Store</a>)
+        <ul class="zg_hrsr">
+          <li><span class="a-list-item">#5 in <a>Regency Historical Romance</a></span></li>
+          <li><span class="a-list-item">#12 in <a>Historical Romance (Kindle Store)</a></span></li>
+        </ul></span></li>
+      <li><span class="a-text-bold">Customer Reviews:</span> 4.5 out of 5 stars</li></ul></div>
+    """
+    cats = amazon_price.extract_page_meta_html(html)["categories"]
+    assert cats == ["Kindle Store", "Regency Historical Romance", "Historical Romance",
+                    "Historical", "Romance", "Kindle eBooks"], cats
+    assert amazon_price.extract_page_meta_html("<html></html>")["categories"] == []
+
+    # ---- rules: one category, specific phrase beats the generic word it contains
+    cases = [
+        (cats, "Romance"),
+        (["Space Opera", "Science Fiction", "Science Fiction & Fantasy", "Kindle eBooks"],
+         "Science Fiction"),
+        (["Kindle Store", "Kindle eBooks"], None),
+        (["Historical Fiction", "Literature & Fiction"], "Historical Fiction"),
+        (["Military History"], "History"),
+        (["True Crime"], "Other Nonfiction"),
+        (["Cozy Mystery"], "Mystery & Thriller"),
+        (["Biographies & Memoirs"], "Biography & Memoir"),
+        (["Domestic Life", "Literature & Fiction"], "Literary & General Fiction"),
+    ]
+    for given, want in cases:
+        got = categorize.classify_from_amazon(given)
+        assert got == want, (given, got, want)
+    assert all(c in categorize.CATEGORIES for _g, c in cases if c)
+    # LLM off -> None, and a garbage answer never becomes a category.
+    assert categorize.classify_llm("T", "A", "D", None, model=None) is None
+    assert categorize._canonical(" science fiction. ") == "Science Fiction"
+    assert categorize._canonical("Sci-fi, probably") is None
+    print(f"categories: capture + {len(cases)} rule cases OK")
+
+    # ---- store / filter / sort
+    db_path = _tmp / "deals-cat.db"
+    def _deal(n, title):
+        return SimpleNamespace(url=f"https://www.bookbub.com/c/{n}", title=title,
+                               author=f"Writer {n}", price="$1.99", original_price="$9.99",
+                               amazon_url=f"https://www.amazon.com/dp/B0CAT0000{n}")
+    deals_db.store_deals([_deal(1, "Love Book"), _deal(2, "Space Book"), _deal(3, "Odd Book")],
+                         "20260901", deals_path=db_path,
+                         grimmory_path=_tmp / "no-such-grimmory.db")
+    conn = deals_db.connect(db_path)
+    try:
+        deals_db.ensure_schema(conn)
+        ids = {t: i for i, t in conn.execute("SELECT id, title FROM deal")}
+        for i in ids.values():
+            deals_db.mark_verified(conn, i, status=config.DEAL_STATUS_CURRENT,
+                                   current_price="$1.99", at="2026-09-01T00:00:00")
+        deals_db.update_category(conn, ids["Love Book"], categorize.join_categories(cats),
+                                 categorize.classify_from_amazon(cats))
+        deals_db.update_category(conn, ids["Space Book"], "Space Opera", "Science Fiction")
+        # Undecided capture: raw categories stored, category stays NULL.
+        deals_db.update_category(conn, ids["Odd Book"], "Kindle Store", None)
+        # A later empty capture must not clobber what is stored.
+        deals_db.update_category(conn, ids["Love Book"], None, None)
+        conn.commit()
+        by = {r["title"]: r["category"] for r in deals_db.current_deals(conn)}
+        assert by == {"Love Book": "Romance", "Space Book": "Science Fiction",
+                      "Odd Book": categorize.UNCATEGORIZED}, by
+        assert [r["title"] for r in deals_db.current_deals(conn, category="Romance")] == ["Love Book"]
+        assert [r["title"] for r in deals_db.current_deals(
+            conn, category=categorize.UNCATEGORIZED)] == ["Odd Book"]
+        ordered = [r["category"] for r in deals_db.sort_deals(
+            deals_db.current_deals(conn), "category", "asc")]
+        assert ordered == ["Romance", "Science Fiction", "Uncategorized"], ordered
+        assert [r["title"] for r in deals_db.unclassified_deals(conn)] == ["Odd Book"]
+    finally:
+        conn.close()
+
+    # The host pass (rules-only here) leaves an unplaceable deal undecided.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "classify_deals", Path(__file__).resolve().parent / "classify_deals.py")
+    classify_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(classify_mod)
+    s = classify_mod.classify_deals(db_path, rules_only=True)
+    assert s == {"seen": 1, "rules": 0, "llm": 0, "none": 1, "changed": 0}, s
+    print("categories: store, no-clobber, filter, sort and host pass OK")
+
+    # ---- the page + the mirror
+    prev_db, prev_covers = config.DEALS_DB, config.DEALS_COVERS_DIR
+    config.DEALS_COVERS_DIR = _tmp / "covers"
+    try:
+        config.DEALS_DB = db_path
+        with TestClient(app) as c:
+            body = c.get("/bookbub-deals").text
+            assert 'id="category-select"' in body and ">Uncategorized</td>" in body
+            assert '<option value="Romance"' in body
+            assert '<option value="Horror"' not in body  # only categories present
+            r = c.get("/bookbub-deals", params={"category": "Science Fiction",
+                                                "sort": "category"})
+            assert r.status_code == 200, r.text[:200]
+            assert "Space Book" in r.text and "Love Book" not in r.text
+            # The filter rides along on the sort links.
+            assert "category=Science+Fiction" in r.text, "sort links dropped the filter"
+            # An unknown category means "All", not an empty page.
+            r = c.get("/bookbub-deals", params={"category": "Nonsense"})
+            assert "Love Book" in r.text and "Space Book" in r.text
+        payload = sync_mod.export_deals()
+        config.DEALS_DB = _tmp / "deals-cat-mirror.db"
+        sync_mod.apply_deals(payload, config.DEALS_COVERS_DIR)
+        conn = deals_db.connect(config.DEALS_DB)
+        try:
+            got = {r["title"]: r["category"] for r in deals_db.current_deals(conn)}
+            assert got["Love Book"] == "Romance", got
+        finally:
+            conn.close()
+        print("categories: /bookbub-deals filter + column, mirror carries category")
+    finally:
+        config.DEALS_DB, config.DEALS_COVERS_DIR = prev_db, prev_covers
+
+
 def _check_owned_progress() -> None:
     """The "Update Owned Books" progress feed: bar arithmetic + activity log.
 
@@ -783,6 +914,7 @@ def main() -> int:
 
     _check_sync(wid)
     _check_hidden_books()
+    _check_categories()
     _check_owned_matching()
     _check_owned_progress()
 

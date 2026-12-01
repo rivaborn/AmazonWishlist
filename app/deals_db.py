@@ -58,7 +58,14 @@ __all__ = [
     "set_hidden",
     "recheck_deals",
     "update_cover_desc",
+    "update_category",
+    "unclassified_deals",
+    "UNCATEGORIZED",
 ]
+
+# Shown (never stored) for a deal whose category is still NULL. Kept here rather
+# than imported from app.categorize so this module stays dependency-free.
+UNCATEGORIZED = "Uncategorized"
 
 # --------------------------------------------------------------------------- #
 # Schema
@@ -83,7 +90,9 @@ CREATE TABLE IF NOT EXISTS deal (
     cover              TEXT,                                   -- book cover filename in data/covers/ (NULL when never captured)
     description        TEXT,                                   -- Amazon book description captured during verification (NULL when never captured)
     stars              REAL,                                   -- Amazon star rating (0-5, e.g. 4.5) captured during verification (NULL when never captured)
-    ratings            INTEGER                                 -- Amazon rating count captured during verification (NULL when never captured)
+    ratings            INTEGER,                                -- Amazon rating count captured during verification (NULL when never captured)
+    amazon_categories  TEXT,                                   -- raw Amazon categories (Best Sellers Rank first, then breadcrumb), ' | '-joined
+    category           TEXT                                    -- one app.categorize.CATEGORIES value; NULL = not decided yet
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_deal_date_bub ON deal(date, bookbub_url);
 
@@ -133,7 +142,8 @@ def _migrate(conn: sqlite3.Connection, backfill_hidden: bool = False) -> None:
     on a fresh DB (where the columns come from SCHEMA_SQL) or an existing one.
     """
     cols = {r[1] for r in conn.execute("PRAGMA table_info(deal)").fetchall()}
-    for col in ("deal_status", "current_price", "verified_at", "cover", "description"):
+    for col in ("deal_status", "current_price", "verified_at", "cover", "description",
+                "amazon_categories", "category"):
         if col not in cols:
             conn.execute(f"ALTER TABLE deal ADD COLUMN {col} TEXT")
     if "stars" not in cols:
@@ -789,8 +799,56 @@ def update_rating(
     )
 
 
+def update_category(
+    conn: sqlite3.Connection,
+    row_id: int,
+    amazon_categories: str | None,
+    category: str | None,
+) -> None:
+    """Persist the raw Amazon categories and/or the decided category for a row
+    (the caller commits).
+
+    Each value is written only when it is not None/empty, so a page that
+    carried no category list, or a classifier that could not decide, never
+    clobbers what an earlier pass stored (never clobber good data).
+    """
+    if amazon_categories:
+        conn.execute("UPDATE deal SET amazon_categories = ? WHERE id = ?",
+                     (amazon_categories, row_id))
+    if category:
+        conn.execute("UPDATE deal SET category = ? WHERE id = ?", (category, row_id))
+
+
+def unclassified_deals(conn: sqlite3.Connection, limit: int | None = None,
+                       *, include_classified: bool = False) -> list[dict]:
+    """Non-hidden deals still lacking a ``category`` (every non-hidden deal
+    when ``include_classified``), for the host-side classification pass.
+
+    Returns ``{id, title, author, description, amazon_categories, category}``
+    dicts in row order; ``limit`` caps the count. Hidden books are skipped for
+    the same reason :func:`recheck_deals` skips them: the tab never shows them.
+    """
+    hidden = hidden_keys(conn)
+    where = "" if include_classified else "WHERE category IS NULL "
+    rows = conn.execute(
+        "SELECT id, title, author, amazon_url, description, amazon_categories, category "
+        f"FROM deal {where}ORDER BY id"
+    ).fetchall()
+    out: list[dict] = []
+    for row_id, title, author, url, description, cats, category in rows:
+        if is_hidden(hidden, title, author, url):
+            continue
+        out.append({"id": row_id, "title": title, "author": author,
+                    "description": description, "amazon_categories": cats,
+                    "category": category})
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
 def current_deals(
-    conn: sqlite3.Connection, show_hidden: bool = False, min_stars: float = 0.0
+    conn: sqlite3.Connection, show_hidden: bool = False, min_stars: float = 0.0,
+    category: str | None = None,
 ) -> list[dict]:
     """Live BookBub deals for the web app's BookBub Deals tab.
 
@@ -818,12 +876,15 @@ def current_deals(
     ``ratings`` (int) are the Amazon rating captured on the last check (None
     when a page never carried them). ``min_stars`` filters to rows whose
     ``stars >= min_stars`` (rows with no rating are excluded when
-    ``min_stars`` > 0; ``min_stars`` 0 or negative shows all).
+    ``min_stars`` > 0; ``min_stars`` 0 or negative shows all). ``category``
+    is the stored category, or :data:`UNCATEGORIZED` when it is still NULL;
+    passing ``category`` keeps only rows with that value (so
+    ``UNCATEGORIZED`` selects the undecided ones).
     """
     hidden_set = hidden_keys(conn)
     rows = conn.execute(
         "SELECT id, date, title, author, deal_price, original_price, amazon_url, "
-        "cover, description, stars, ratings "
+        "cover, description, stars, ratings, category "
         "FROM deal WHERE deal_status = ? AND amazon_url IS NOT NULL "
         "AND owned_in_grimmory IS NOT 1 "
         "AND (? <= 0 OR (stars IS NOT NULL AND stars >= ?)) "
@@ -832,9 +893,12 @@ def current_deals(
     ).fetchall()
     out: list[dict] = []
     for (row_id, date, title, author, deal_price, original_price, amazon_url,
-         cover, description, stars, ratings) in rows:
+         cover, description, stars, ratings, cat) in rows:
         hidden = 1 if is_hidden(hidden_set, title, author, amazon_url) else 0
         if hidden and not show_hidden:
+            continue
+        cat = cat or UNCATEGORIZED
+        if category and cat != category:
             continue
         out.append(
             {
@@ -852,6 +916,7 @@ def current_deals(
                 "description": description,
                 "stars": stars,
                 "ratings": ratings,
+                "category": cat,
             }
         )
     return out
@@ -895,7 +960,8 @@ def sort_deals(rows: list[dict], sort: str = "date", direction: str = "desc") ->
     ``sort`` is one of ``"date"`` (the ``YYYY-MM-DD`` ``date`` string,
     lexicographic = chronological), ``"price"`` (numeric ``deal_price_cents``),
     ``"original"`` (numeric ``original_price_cents``), ``"stars"`` (numeric
-    rating), ``"title"`` or ``"author"`` (string, case-insensitive).
+    rating), ``"title"``, ``"author"`` or ``"category"`` (string,
+    case-insensitive).
     ``direction`` is ``"asc"`` or ``"desc"``. For columns whose value can be
     None (``price``/``original``/``stars``) the blank rows are always placed
     last, regardless of direction. A new list is returned; the caller's list
@@ -907,8 +973,8 @@ def sort_deals(rows: list[dict], sort: str = "date", direction: str = "desc") ->
     if sort == "title":
         ordered.sort(key=lambda r: (r.get("title") or "").lower(), reverse=(direction == "desc"))
         return ordered
-    if sort == "author":
-        ordered.sort(key=lambda r: (r.get("author") or "").lower(), reverse=(direction == "desc"))
+    if sort in ("author", "category"):
+        ordered.sort(key=lambda r: (r.get(sort) or "").lower(), reverse=(direction == "desc"))
         return ordered
     if sort in ("price", "original", "stars"):
         col = {"price": "deal_price_cents", "original": "original_price_cents", "stars": "stars"}[sort]
