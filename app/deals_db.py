@@ -850,18 +850,22 @@ def llm_pending_deals(conn: sqlite3.Connection) -> list[dict]:
 
 def unclassified_deals(conn: sqlite3.Connection, limit: int | None = None,
                        *, include_classified: bool = False) -> list[dict]:
-    """Non-hidden deals still lacking a ``category`` (every non-hidden deal
-    when ``include_classified``), for the host-side classification pass.
+    """Deals that can still reach the tab and lack a ``category`` (all such
+    deals when ``include_classified``), for the host-side classification pass.
 
     Returns ``{id, title, author, description, amazon_categories, category}``
-    dicts in row order; ``limit`` caps the count. Hidden books are skipped for
-    the same reason :func:`recheck_deals` skips them: the tab never shows them.
+    dicts in row order; ``limit`` caps the count. Skipped, because the tab can
+    never show them and each would cost an LLM call: ``expired`` deals
+    (terminal -- they were ~85% of the undecided rows on 2026-12-01), books
+    owned in Grimmory, and hidden books (as :func:`recheck_deals` does).
     """
     hidden = hidden_keys(conn)
-    where = "" if include_classified else "WHERE category IS NULL "
+    where = "" if include_classified else "AND category IS NULL "
     rows = conn.execute(
         "SELECT id, title, author, amazon_url, description, amazon_categories, category "
-        f"FROM deal {where}ORDER BY id"
+        "FROM deal WHERE (deal_status IS NULL OR deal_status != ?) "
+        f"AND owned_in_grimmory IS NOT 1 {where}ORDER BY id",
+        (DEAL_STATUS_EXPIRED,),
     ).fetchall()
     out: list[dict] = []
     for row_id, title, author, url, description, cats, category in rows:

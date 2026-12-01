@@ -514,6 +514,13 @@ def _check_categories() -> None:
             deals_db.current_deals(conn), "category", "asc")]
         assert ordered == ["Romance", "Science Fiction", "Uncategorized"], ordered
         assert [r["title"] for r in deals_db.unclassified_deals(conn)] == ["Odd Book"]
+        # An expired deal can never reach the tab: no LLM call is spent on it.
+        deals_db.mark_verified(conn, ids["Odd Book"], status=config.DEAL_STATUS_EXPIRED,
+                               current_price="$9.99", at="2026-09-02T00:00:00")
+        assert deals_db.unclassified_deals(conn) == []
+        deals_db.mark_verified(conn, ids["Odd Book"], status=config.DEAL_STATUS_CURRENT,
+                               current_price="$1.99", at="2026-09-03T00:00:00")
+        conn.commit()
     finally:
         conn.close()
 
