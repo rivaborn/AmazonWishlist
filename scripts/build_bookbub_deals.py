@@ -17,11 +17,15 @@ Usage (from the repo root):
 Options:
     --date        Day to pull, YYYYMMDD (default: today).
     --out         Where to write the markdown report (default: config).
-    --llm-model   Optionally normalise the list through the local LLMConfig
-                  gateway (OpenAI-compatible chat completions at LLM_BASE_URL).
-                  Off by default (LLM_MODEL); the deterministic selectolax
-                  parse is the deliverable — an LLM failure NEVER blocks the
-                  write, it only logs a warning and falls back to the raw list.
+    --llm-model   Optionally reformat the list through this model on the local
+                  LLM gateway (OpenAI-compatible chat completions at
+                  LLM_BASE_URL). Opt-in ONLY: it does NOT fall back to
+                  LLM_MODEL, which is set on the primary for the deal
+                  verifier's price/category fallbacks. The deterministic
+                  selectolax table is the deliverable (the LLM's bullet list
+                  drops the heading and links to BookBub, not Amazon) — an LLM
+                  failure NEVER blocks the write, it only logs a warning and
+                  falls back to the table.
 
 Exit codes: 0 = written; 1 = fetch/parse error; 2 = missing --link / usage.
 """
@@ -46,7 +50,6 @@ from app.config import (  # noqa: E402
     DEALS_DB,
     GRIMMORY_DB,
     LLM_BASE_URL,
-    LLM_MODEL,
     LLM_TIMEOUT,
 )
 
@@ -161,9 +164,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="Day to pull, YYYYMMDD (default: today).")
     parser.add_argument("--out", default=None, type=Path,
                         help=f"Report path (default: {BOOKBUB_OUTPUT}).")
-    parser.add_argument("--llm-model", default=LLM_MODEL,
-                        help="Normalise the list through this model on the local LLM "
-                             "gateway (default: LLM_MODEL env; empty = off).")
+    # Opt-in only -- deliberately NOT defaulted from LLM_MODEL. That variable
+    # turns on the verifier's price/category fallbacks on the primary; reusing
+    # it here silently swapped this report's table for the LLM's bullet list.
+    parser.add_argument("--llm-model", default="", metavar="MODEL",
+                        help="Reformat the list through this model on the local LLM "
+                             "gateway (opt-in; default: off, independent of LLM_MODEL).")
     args = parser.parse_args(argv)
 
     link = args.link or BOOKBUB_LOGIN_LINK

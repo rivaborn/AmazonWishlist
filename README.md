@@ -535,7 +535,7 @@ python scripts/build_bookbub_deals.py --link '<outbound link from the daily emai
 - `--link` — today's outbound email link, or the `BOOKBUB_LOGIN_LINK` env var. It **rotates daily** — use the link from the email you just received; a stale one will not log in.
 - `--date` — day to pull, `YYYYMMDD` (default: today).
 - `--out` — report path (default: `booklist.md` at the repo root).
-- `--llm-model` — optional: normalise the list through the local LLM gateway (see below).
+- `--llm-model MODEL` — optional, **opt-in only**: reformat the list through that model on the local LLM gateway (see below). It does not fall back to `LLM_MODEL`.
 
 The script fetches the deals, stores them in the deals database (see below), then writes the report atomically (tmp + replace), so a failed run never leaves a half-written file. Exit codes: `0` written, `1` fetch/parse error, an empty day, or a deals-DB write failure, `2` missing `--link`.
 
@@ -749,8 +749,8 @@ The BookBub credentials and session link are never committed (the credentials ar
 | `BOOKBUB_BACKFILL_DELAY` | `3` | Seconds between date navigations within a session (jittered ±25%). |
 | `BOOKBUB_BACKFILL_BACKOFF` | `30` | Seconds to sleep between sessions; doubled when Cloudflare re-challenges are detected. |
 | `BOOKBUB_BACKFILL_PROGRESS` | `data/backfill_progress.json` | Per-date status mirror for resuming (atomic writes; gitignored via `data/`). |
-| `LLM_BASE_URL` | `http://192.168.1.15:11430/v1` | Local LLMConfig gateway (OpenAI-compatible) used for optional normalisation. |
-| `LLM_MODEL` | *(unset = off)* | Model for `--llm-model`. The deterministic parse is the deliverable — an unavailable model/gateway only logs a warning and writes the parsed list as-is. |
+| `LLM_BASE_URL` | `http://192.168.1.15:11430/v1` | Local LLMConfig gateway (OpenAI-compatible) used by every LLM fallback below and by `build_bookbub_deals.py --llm-model`. |
+| `LLM_MODEL` | *(unset = off)* | Model for the deal verifier's LLM fallbacks, both run on the host by `scripts/finish_deals.py` after the tunnel is down: the price of a page whose selectors missed, and the category of a deal the keyword rules could not place. **Not** used by `build_bookbub_deals.py`, whose `--llm-model` is opt-in only. An unavailable model/gateway only logs a warning. |
 | `LLM_TIMEOUT` | `120` | Timeout (seconds) for the LLM call. |
 | `NORDVPN_TOKEN` | *(unset)* | Nord Account access token for the live-deal verifier's host-CLI mode. **Env-only** (or `--nord-token`) — never committed, never given a default. Current clients have no username/password login. |
 | `NORDVPN_CLI` | `nordvpn` | Path to the NordVPN CLI (override if it is not on `PATH`). |
@@ -768,7 +768,7 @@ The BookBub credentials and session link are never committed (the credentials ar
 | `WISHLIST_VPN_LEASE` | `wishlist` | The VPNManager lease the verifier rotates (`sudo -n vpnmgr rotate <lease> --json`). |
 | `WISHLIST_VPN_ENDPOINT` | `https://api.ipify.org` | Endpoint the egress checks curl (must be reachable through the tunnel's DNS). |
 
-The local LLM gateway is an **optional normalisation step, off by default**: `--llm-model`/`LLM_MODEL` reformat the parsed list via `POST {LLM_BASE_URL}/chat/completions`. It never blocks the write — on any failure the raw parsed list is written instead.
+For `build_bookbub_deals.py` the local LLM gateway is an **optional reformatting step, opt-in only**: `--llm-model MODEL` reformats the parsed list via `POST {LLM_BASE_URL}/chat/completions`; `LLM_MODEL` does not turn it on. It never blocks the write — on any failure the raw parsed list is written instead.
 
 ### Runtime settings (Settings tab)
 
