@@ -439,8 +439,22 @@ def _check_categories() -> None:
       <li><span class="a-text-bold">Customer Reviews:</span> 4.5 out of 5 stars</li></ul></div>
     """
     cats = amazon_price.extract_page_meta_html(html)["categories"]
-    assert cats == ["Kindle Store", "Regency Historical Romance", "Historical Romance",
-                    "Historical", "Romance", "Kindle eBooks"], cats
+    assert cats == ["Regency Historical Romance", "Historical Romance",
+                    "Historical", "Romance", "Kindle eBooks", "Kindle Store"], cats
+    # The live markup: no "#" before the rank, and a "(Books)" store suffix.
+    live = """<div id="detailBulletsWrapper_feature_div"><ul><li><span class="a-list-item">
+      <span class="a-text-bold"> Best Sellers Rank: </span> 376,075 in Books (<a>See Top 100 in Books</a>)
+      <ul class="a-unordered-list a-nostyle a-vertical zg_hrsr">
+        <li><span class="a-list-item"> 2 in <a>Cultural Heritage Fiction</a></span></li>
+        <li><span class="a-list-item"> 50 in <a>Psychological Fiction (Books)</a></span></li>
+      </ul></span></li>
+      <li><span class="a-list-item"><span class="a-text-bold"> Customer reviews: </span></span></li></ul></div>"""
+    got = amazon_price.extract_page_meta_html(live)["categories"]
+    assert got == ["Cultural Heritage Fiction", "Psychological Fiction"], got
+    # Same text with the links stripped exercises the regex fallback.
+    plain = live.replace('class="a-unordered-list a-nostyle a-vertical zg_hrsr"', "")
+    got = amazon_price.extract_page_meta_html(plain)["categories"]
+    assert got == ["Books", "Cultural Heritage Fiction", "Psychological Fiction"], got
     assert amazon_price.extract_page_meta_html("<html></html>")["categories"] == []
 
     # ---- rules: one category, specific phrase beats the generic word it contains

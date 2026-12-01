@@ -150,9 +150,14 @@ BSR_SELECTORS = (
     "#prodDetails",
 )
 BREADCRUMB_SELECTOR = "#wayfinding-breadcrumbs_feature_div li a"
-# "#1,234 in Kindle Store (" / "#5 in Historical Romance" -- the name runs to the
-# next "(", "#" or end. Applied to the text AFTER the "Best Sellers Rank" label.
-_BSR_ENTRY_RE = re.compile(r"#\s*[\d,]+\s+in\s+([^#(]+?)\s*(?=\(|#|$)")
+# Fallback when the `ul.zg_hrsr` links are missing: "#1,234 in Kindle Store (" /
+# "5 in Historical Romance" -- the "#" is optional (the live pages omit it), and
+# the name runs to the next "(", "#", next "<n> in " entry, or end. Applied to the
+# text AFTER the "Best Sellers Rank" label.
+_BSR_ENTRY_RE = re.compile(
+    r"(?:#\s*)?\b[\d,]+\s+in\s+(.+?)\s*(?=\(|#|\s[\d,]+\s+in\s|$)")
+# A trailing "(Books)" / "(Kindle Store)" store qualifier on a BSR link.
+_STORE_SUFFIX_RE = re.compile(r"\s*\((?:Books|Kindle Store|Kindle eBooks)\)\s*$", re.IGNORECASE)
 _BSR_LABEL_RE = re.compile(r"Best\s*Sellers\s*Rank", re.IGNORECASE)
 # Text that follows the BSR block in the details list; cut there so the next
 # bullet is never read as a category.
@@ -189,10 +194,21 @@ def _extract_categories(tree) -> list[str]:
             m = _BSR_LABEL_RE.search(text)
             if not m:
                 continue
+            # Preferred: the per-category rank links ("2 in <a>Cultural
+            # Heritage Fiction</a>"), in page (= rank) order.
+            links = [_STORE_SUFFIX_RE.sub("", _collapse_ws(a.text()))
+                     for a in node.css("ul.zg_hrsr li a")]
+            links = [x for x in links if x]
+            if links:
+                out.extend(links)
+                break
             text = text[m.end():]
             end = _BSR_END_RE.search(text)
             if end:
                 text = text[:end.start()]
+            # Drop "(See Top 100 in Books)" / "(Books)" first: the link text
+            # inside it would otherwise read as one more "<n> in X" entry.
+            text = _collapse_ws(re.sub(r"\([^)]*\)", " ", text))
             out.extend(e.strip(" :") for e in _BSR_ENTRY_RE.findall(text))
             break
         crumbs = [_collapse_ws(a.text()) for a in tree.css(BREADCRUMB_SELECTOR)]
