@@ -17,6 +17,14 @@ Two stages, deliberately split across two places:
 The vocabulary is fixed (:data:`CATEGORIES`) so the tab's filter dropdown stays
 short and consistent; an undecided deal is stored as NULL and shown as
 :data:`UNCATEGORIZED`.
+
+Separately from the genre, :data:`UNLIKELY` is an ADDITIONAL tag for a book
+the user is unlikely to want (:data:`UNLIKELY_RULES` -- billionaire
+protagonists, mafia, box sets/collections). A billionaire romance stays
+Romance and is also Unlikely. The tag is never stored: :func:`unlikely_reason`
+is pure regex over what the deal row already holds (title, description, Amazon
+categories), so the BookBub tab computes it at read time -- an edit to the
+rules applies on the next page load, on the mirror too, with no reclassify.
 """
 from __future__ import annotations
 
@@ -31,6 +39,9 @@ from .deals_db import UNCATEGORIZED
 __all__ = [
     "CATEGORIES",
     "UNCATEGORIZED",
+    "UNLIKELY",
+    "UNLIKELY_RULES",
+    "unlikely_reason",
     "classify_from_amazon",
     "classify_llm",
     "classify",
@@ -57,6 +68,44 @@ CATEGORIES: tuple[str, ...] = (
     "Cookbooks",
     "Children & Teen",
     "Other Nonfiction",
+)
+
+# Not a genre but an additional tag on top of one (see UNLIKELY_RULES). Also
+# the BookBub tab's filter value for "every Unlikely-tagged deal".
+UNLIKELY = "Unlikely"
+
+# ---------------------------------------------------------------------------
+# "Unlikely" criteria -- ADD NEW CRITERIA HERE.
+#
+# A book meeting ANY rule is tagged Unlikely IN ADDITION to its genre. Each
+# rule is (reason, field, pattern):
+#   field "title" -- the deal title only;
+#   field "text"  -- title + description + the stored Amazon category list.
+# Patterns are case-insensitive regexes; the reason is shown as the tag's
+# hover text. Nothing is stored, so an edit takes effect on the next load of
+# the BookBub tab -- no reclassify, no Amazon traffic.
+# ---------------------------------------------------------------------------
+_NUM = r"(?:two|three|four|five|six|seven|eight|nine|ten|twelve|\d+)"
+UNLIKELY_RULES: tuple[tuple[str, str, re.Pattern], ...] = tuple(
+    (reason, field, re.compile(p, re.IGNORECASE))
+    for reason, field, p in (
+        # 1) A protagonist is a billionaire.
+        ("billionaire", "text", r"\bbillionaires?\b"),
+        # 2) Mafia related (incl. the Russian/Italian mob variants).
+        ("mafia", "text",
+         r"\bmafi(?:a|oso|osi)\b|\bmob (?:boss|bosses|family|families|prince|princess|king|wife)\b|"
+         r"\bcosa nostra\b|\bbratva\b|\bcamorra\b|'?\bndrangheta\b"),
+        # 3) Book collection: box sets, omnibuses, "Books 1-3", whole trilogies.
+        ("collection", "title",
+         r"\bbox(?:ed)?[- ]?sets?\b|\bomnibus\b|\bcollection\b|\bbundle\b|\bcomplete series\b|"
+         r"\bbooks?\s*#?\d+\s*(?:-|–|—|to|through|thru|&|and)\s*#?\d+|"
+         r"\b(?:duology|trilogy|quartet|quintet)\s*(?:\)|\]|:|$)"),
+        ("collection", "text",
+         r"\bthis (?:box(?:ed)?[- ]?set|bundle|collection|omnibus)\b|"
+         rf"\b(?:includes|contains|featuring|collects)\b[^.]{{0,40}}\b{_NUM} (?:complete |full[- ]length |"
+         r"bestselling |standalone |stand-alone |thrilling |gripping )*(?:novels|books|novellas)\b|"
+         rf"\ball {_NUM} (?:books|novels|novellas)\b"),
+    )
 )
 
 _SEP = " | "
@@ -123,6 +172,20 @@ def _rule_match(text: str) -> str | None:
     for pattern, category in _RULES:
         if pattern.search(text):
             return category
+    return None
+
+
+def unlikely_reason(title: str | None, description: str | None,
+                    amazon_categories: str | list[str] | None) -> str | None:
+    """The reason (``"billionaire"`` / ``"mafia"`` / ``"collection"`` ...) the
+    first matching :data:`UNLIKELY_RULES` entry gives, or None. Pure, no network."""
+    if isinstance(amazon_categories, list):
+        amazon_categories = join_categories(amazon_categories)
+    title = title or ""
+    text = "\n".join(x for x in (title, description, amazon_categories) if x)
+    for reason, field, pattern in UNLIKELY_RULES:
+        if pattern.search(title if field == "title" else text):
+            return reason
     return None
 
 

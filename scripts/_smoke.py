@@ -480,6 +480,28 @@ def _check_categories() -> None:
     assert categorize._canonical("Sci-fi, probably") is None
     print(f"categories: capture + {len(cases)} rule cases OK")
 
+    # ---- "Unlikely": an additional tag, never a category of its own
+    assert categorize.UNLIKELY not in categorize.CATEGORIES
+    unlikely_cases = [
+        (("Bought by the Billionaire", None, None), "billionaire"),
+        (("Her Secret", "A ruthless billionaire CEO needs a fake fiancee.", None), "billionaire"),
+        (("Blood Vows", None, "Mafia Romance | Romance"), "mafia"),
+        (("Vows", "Heir to the Bratva throne, he takes what he wants.", None), "mafia"),
+        (("The Mob Boss's Bride", None, None), "mafia"),
+        (("The Hunger Games Trilogy", None, None), "collection"),
+        (("Wolf Pack: Books 1-3", None, None), "collection"),
+        (("Night Shift Box Set", None, None), "collection"),
+        (("Night Shift", "This box set includes three full-length novels.", None), "collection"),
+        (("Night", "Includes all three complete novels in the series!", None), "collection"),
+        (("Mockingjay (The Hunger Games Trilogy Book 3)", None, None), None),
+        (("The Hunger Games (Book 1)", "A girl volunteers in her sister's place.", None), None),
+        (("Love Book", None, "Contemporary Romance | Romance"), None),
+    ]
+    for (title, desc, amz), want in unlikely_cases:
+        got = categorize.unlikely_reason(title, desc, amz)
+        assert got == want, (title, desc, amz, got, want)
+    print(f"categories: {len(unlikely_cases)} Unlikely tag cases OK")
+
     # ---- store / filter / sort
     db_path = _tmp / "deals-cat.db"
     def _deal(n, title):
@@ -503,6 +525,9 @@ def _check_categories() -> None:
         deals_db.update_category(conn, ids["Odd Book"], "Kindle Store", None)
         # A later empty capture must not clobber what is stored.
         deals_db.update_category(conn, ids["Love Book"], None, None)
+        # A billionaire romance: stays Romance, the page adds the Unlikely tag.
+        conn.execute("UPDATE deal SET description = ? WHERE id = ?",
+                     ("She never meant to fall for a billionaire.", ids["Love Book"]))
         conn.commit()
         by = {r["title"]: r["category"] for r in deals_db.current_deals(conn)}
         assert by == {"Love Book": "Romance", "Space Book": "Science Fiction",
@@ -553,6 +578,14 @@ def _check_categories() -> None:
             # An unknown category means "All", not an empty page.
             r = c.get("/bookbub-deals", params={"category": "Nonsense"})
             assert "Love Book" in r.text and "Space Book" in r.text
+            # Unlikely is a tag beside the genre, and its own filter value.
+            assert 'Romance <span class="unlikely-tag" title="Unlikely: billionaire">' in body
+            assert '<option value="Unlikely"' in body
+            assert body.count('class="unlikely-tag"') == 1
+            r = c.get("/bookbub-deals", params={"category": "Unlikely"})
+            assert "Love Book" in r.text and "Space Book" not in r.text
+            r = c.get("/bookbub-deals", params={"category": "Romance"})
+            assert "Love Book" in r.text, "an Unlikely book must keep its genre"
         payload = sync_mod.export_deals()
         config.DEALS_DB = _tmp / "deals-cat-mirror.db"
         sync_mod.apply_deals(payload, config.DEALS_COVERS_DIR)

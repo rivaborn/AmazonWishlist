@@ -100,7 +100,7 @@
       <td>{{ r.original_price or '—' }}</td>
       <td class="ts">{{ r.date }}</td>
       <td class="stars">{% if r.stars %}{{ r.stars }}★ <span class="rt">({{ '{:,}'.format(r.ratings) if r.ratings else '' }})</span>{% else %}—{% endif %}</td>
-      <td class="category">{{ r.category }}</td>
+      <td class="category">{{ r.category }}{% if r.unlikely %} <span class="unlikely-tag" title="Unlikely: {{ r.unlikely }}">Unlikely</span>{% endif %}</td>
     </tr>
   {% endfor %}
   </tbody>

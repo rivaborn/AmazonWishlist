@@ -353,6 +353,18 @@ input[type="checkbox"] {
 .category-filter select { max-width: none; }
 /* Category column on the BookBub table: a short genre label, kept on one line. */
 td.category { white-space: nowrap; font-size: var(--fs-xs); }
+/* The "Unlikely" tag beside the genre (app.categorize.UNLIKELY_RULES): a flat
+   red block, so its text is the pinned --paper-fixed (never inverts). */
+.unlikely-tag {
+  display: inline-block;
+  margin-left: var(--sp-1);
+  padding: 0 var(--sp-1);
+  background: var(--red);
+  color: var(--paper-fixed);
+  font-weight: var(--w-bold);
+  text-transform: uppercase;
+  letter-spacing: var(--track-caps);
+}
 
 /* ==========================================================================
    Tables — 3px header rule, 1px row rules, tabular figures

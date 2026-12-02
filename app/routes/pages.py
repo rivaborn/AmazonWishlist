@@ -93,8 +93,9 @@ BOOKBUB_SORT_DEFAULTS = {
 
 def _bookbub_category(value: str) -> str:
     """An incoming ?category= checked against the fixed list (plus
-    Uncategorized); anything else -- including blank -- means "All" ("")."""
-    allowed = (*categorize.CATEGORIES, categorize.UNCATEGORIZED)
+    Uncategorized and the Unlikely tag); anything else -- including blank --
+    means "All" ("")."""
+    allowed = (*categorize.CATEGORIES, categorize.UNCATEGORIZED, categorize.UNLIKELY)
     return value if value in allowed else ""
 
 
@@ -217,6 +218,11 @@ def bookbub_deals_page(
     `?category=<name>` keeps only deals in that category (app.categorize; one
     of the fixed list, or "Uncategorized" for a deal not yet decided); the
     dropdown offers only the categories present in the unfiltered rows.
+    "Unlikely" is an additional tag, not a category: each row's `unlikely`
+    (the matching rule's reason, or None) is computed here at read time from
+    the stored title/description/Amazon categories
+    (categorize.unlikely_reason), so the row keeps its genre and
+    `?category=Unlikely` keeps every tagged row whatever its genre.
     """
     s, d = _sort_dir(sort, direction, BOOKBUB_SORT_DEFAULTS)
     pp = _bookbub_per_page(per_page)
@@ -232,11 +238,25 @@ def bookbub_deals_page(
         conn.close()
     # Filter after the read (not via current_deals(category=)) so the dropdown
     # can list the categories present in the unfiltered set from the same rows.
+    for r in all_rows:
+        r["unlikely"] = categorize.unlikely_reason(
+            r["title"], r["description"], r["amazon_categories"])
     present = {r["category"] for r in all_rows}
-    category_options = [c for c in (*categorize.CATEGORIES, categorize.UNCATEGORIZED)
+    if any(r["unlikely"] for r in all_rows):
+        present.add(categorize.UNLIKELY)
+    category_options = [c for c in (*categorize.CATEGORIES, categorize.UNCATEGORIZED,
+                                     categorize.UNLIKELY)
                         if c in present or c == cat]
+
+    def _in_category(r: dict) -> bool:
+        if not cat:
+            return True
+        if cat == categorize.UNLIKELY:
+            return bool(r["unlikely"])
+        return r["category"] == cat
+
     rows = deals_db.sort_deals(
-        [r for r in all_rows if not cat or r["category"] == cat],
+        [r for r in all_rows if _in_category(r)],
         sort=s, direction=d,
     )
     extra = {"show_hidden": show_hidden, "per_page": pp, "min_stars": ms}

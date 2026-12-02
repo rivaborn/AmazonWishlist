@@ -917,7 +917,7 @@ def current_deals(
     hidden_set = hidden_keys(conn)
     rows = conn.execute(
         "SELECT id, date, title, author, deal_price, original_price, amazon_url, "
-        "cover, description, stars, ratings, category "
+        "cover, description, stars, ratings, category, amazon_categories "
         "FROM deal WHERE deal_status = ? AND amazon_url IS NOT NULL "
         "AND owned_in_grimmory IS NOT 1 "
         "AND (? <= 0 OR (stars IS NOT NULL AND stars >= ?)) "
@@ -926,7 +926,7 @@ def current_deals(
     ).fetchall()
     out: list[dict] = []
     for (row_id, date, title, author, deal_price, original_price, amazon_url,
-         cover, description, stars, ratings, cat) in rows:
+         cover, description, stars, ratings, cat, amazon_categories) in rows:
         hidden = 1 if is_hidden(hidden_set, title, author, amazon_url) else 0
         if hidden and not show_hidden:
             continue
@@ -950,6 +950,7 @@ def current_deals(
                 "stars": stars,
                 "ratings": ratings,
                 "category": cat,
+                "amazon_categories": amazon_categories,
             }
         )
     return out
