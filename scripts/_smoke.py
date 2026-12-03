@@ -782,6 +782,117 @@ def _check_owned_matching() -> None:
     print("owned: a missing catalog audits as unknown, not as not-owned")
 
 
+def _check_reddit() -> None:
+    """The Reddit tab end to end, with no network: link extraction (the
+    r/ebookdeals layout puts the store links on the line UNDER "Title by
+    Author"), the JSON payload walk, the processing pipeline with fake
+    fetchers, read-time ownership, and "never clobber" on an empty re-fetch."""
+    import sqlite3
+
+    from app import reddit
+
+    md = (
+        "Books in bold have not been on sale in a long time:\n\n"
+        "**Star Trek: 16 The Final Reflection** by John M. Ford on 1984-05-01\n\n"
+        "([Amazon](https://www.amazon.com/dp/B0RDT00001?tag=x-20)) "
+        "([Apple](https://books.apple.com/x)) ([B&N](https://bn.com/x))\n\n"
+        "Klingon Captain Krenn is a ruthless war strategist. "
+        "[Read reviews and buying options here](https://example.com/1)\n\n"
+        "Star Trek: Voyager: 5 Incident At Arbuk by John Gregory Betancourt on 1995-11-01\n\n"
+        "[(Amazon)](https://amzn.to/short1) [(Apple)](https://books.apple.com/y)\n\n"
+        "* [Owned Via Wishlist](https://www.amazon.com/Some\\_Slug/dp/B0RDT00003/) by A Writer\n"
+        "* [Blocked Lookup Book](https://www.amazon.com/gp/product/B0RDT00004) by Late Author\n"
+        "* duplicate [again](https://www.amazon.com/dp/B0RDT00001)\n"
+        "* UK store https://www.amazon.co.uk/dp/B0RDT00001\n"
+    )
+    found = reddit.extract_links(md)
+    got = [(l.asin, l.short) for l in found.links]
+    assert got == [("B0RDT00001", False), (None, True), ("B0RDT00003", False),
+                   ("B0RDT00004", False)], got
+    assert found.other_store == 1, found.other_store
+    assert reddit.guess_from_context(found.links[0].context) == (
+        "Star Trek: 16 The Final Reflection", "John M. Ford"), found.links[0].context
+    assert reddit.guess_from_context(found.links[1].context)[1] == "John Gregory Betancourt"
+    # The same layout as a pasted page source.
+    html = ('<p><strong>Some Title</strong> by Jane Doe on 2001-01-01</p>'
+            '<p>(<a href="https://www.amazon.com/dp/B0RDTHTML1">Amazon</a>) '
+            '(<a href="https://books.apple.com/z">Apple</a>)</p>')
+    h = reddit.extract_links(html).links
+    assert [(l.asin, reddit.guess_from_context(l.context)) for l in h] == [
+        ("B0RDTHTML1", ("Some Title", "Jane Doe"))], h
+    print("reddit: links found under 'Title by Author' rows, markdown and HTML")
+
+    payload = [
+        {"data": {"children": [{"data": {"title": "Deals", "selftext": "body"}}]}},
+        {"data": {"children": [{"kind": "t1", "data": {"body": "c1", "replies": {
+            "data": {"children": [{"kind": "t1", "data": {"body": "c2"}}]}}}}]}},
+    ]
+    title, texts = reddit.parse_post_json(payload)
+    assert title == "Deals" and "c1" in texts and "c2" in texts, texts
+
+    grim = _tmp / "grimmory-reddit.db"
+    g = sqlite3.connect(grim)
+    g.execute("CREATE TABLE book (title TEXT, author TEXT)")
+    # Owned only via the title variant ("Star Trek: 16 X" -> "X").
+    g.execute("INSERT INTO book VALUES ('The Final Reflection', 'Ford, John M.')")
+    g.commit()
+    g.close()
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO book (asin, title, author, product_url, first_seen, "
+            "last_seen, purchased) VALUES ('B0RDT00003', 'Owned Via Wishlist', "
+            "'A Writer', 'x', 'now', 'now', 1)")
+
+    amazon_calls = []
+
+    def fake_amazon(asin, client):
+        amazon_calls.append(asin)
+        if asin == "B0RDT00004":
+            raise reddit.AmazonBlocked("anti-bot stub")
+        return {"B0RDT00002": ("Incident at Arbuk (Star Trek: Voyager Book 5)",
+                               "John Gregory Betancourt")}.get(asin, (None, None))
+
+    prev = (config.GRIMMORY_DB, config.DEALS_DB)
+    config.GRIMMORY_DB, config.DEALS_DB = grim, _tmp / "no-deals.db"
+    try:
+        pid = reddit.add_post(
+            "https://www.reddit.com/r/ebookdeals/comments/abc123/star_trek/?utm=1")
+        reddit.process_post(
+            pid, fetch=lambda url: ("Star Trek Deals", md),
+            resolve_short=lambda url: "B0RDT00002", amazon=fake_amazon,
+            sleep=lambda s: None)
+        post = reddit.list_posts()[0]
+        assert post["status"] == "done" and post["title"] == "Star Trek Deals", post
+        assert "blocked" in (post["error"] or ""), post["error"]
+        # B0RDT00003 came from the wishlist table: no Amazon request for it.
+        assert amazon_calls == ["B0RDT00001", "B0RDT00002", "B0RDT00004"], amazon_calls
+        not_owned = [b["asin"] for b in post["not_owned"]]
+        owned = {b["asin"]: b["owned_reason"] for b in post["owned"]}
+        assert not_owned == ["B0RDT00002", "B0RDT00004"], (not_owned, owned, post["unknown"])
+        assert "Grimmory" in owned["B0RDT00001"] and "purchased" in owned["B0RDT00003"], owned
+        blocked = [b for b in post["not_owned"] if b["asin"] == "B0RDT00004"][0]
+        assert blocked["note"] and blocked["author"] == "Late Author", blocked
+        assert post["links_other"] == 1, post
+
+        # A re-fetch that finds nothing must keep the list it had.
+        reddit.requeue(pid)
+        reddit.process_post(pid, fetch=lambda url: ("Star Trek Deals", "removed"),
+                            resolve_short=lambda u: None, amazon=fake_amazon,
+                            sleep=lambda s: None)
+        post = reddit.list_posts()[0]
+        assert post["status"] == "error" and post["total"] == 4, post
+    finally:
+        config.GRIMMORY_DB, config.DEALS_DB = prev
+    print("reddit: pipeline resolves cheap sources first, ownership at read time, "
+          "an empty re-fetch keeps the list")
+
+    try:
+        reddit.normalise_post_url("https://example.com/r/x/comments/1")
+        raise AssertionError("a non-Reddit URL was accepted")
+    except ValueError:
+        pass
+
+
 def main() -> int:
     init_db()
     wid = add_wishlist("https://www.amazon.com/hz/wishlist/ls/FAKETEST", "smoke")
@@ -1039,6 +1150,7 @@ def main() -> int:
     _check_deferred_llm_prices()
     _check_owned_matching()
     _check_owned_progress()
+    _check_reddit()
 
     # Hit every page through the HTTP layer
     paths = [
@@ -1054,6 +1166,7 @@ def main() -> int:
         "/api/sync/status",
         "/settings",
         "/api/owned/status",
+        "/reddit",
         "/deals?min_dollar=2&min_pct=20&basis=list",
     ]
     with TestClient(app) as c:
@@ -1115,6 +1228,9 @@ def main() -> int:
                 ("/api/login/save", {}),
                 ("/api/login/cancel", {}),
                 ("/api/login/heartbeat", {}),
+                ("/api/reddit", {"data": {"url": "https://www.reddit.com/r/x/comments/1/"}}),
+                ("/api/reddit/1/refresh", {}),
+                ("/api/reddit/1/delete", {}),
             ]
             for path, kw in writes:
                 r = c.post(path, **kw)
@@ -1135,6 +1251,9 @@ def main() -> int:
 
             # The nav must not offer a Login tab a mirror cannot use.
             assert '>Login<' not in c.get("/deals").text
+            # The Reddit tab sends requests to Amazon: primary-only.
+            assert '>Reddit<' not in c.get("/deals").text
+            assert c.get("/reddit").status_code == 403
             print("mirror: every page renders read-only, no Login tab")
 
             # The mirror panel and the JSON endpoint must agree about the peer.

@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Reddit{% endblock %}
+{% block head %}{% if any_active %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
+{% block content %}
+<h2>Reddit</h2>
+<p class="hint">Add a Reddit post, such as an r/ebookdeals list. Every amazon.com link in the post and its comments is collected, and the books you do not own are listed below. You own a book if it is ticked Purchased on a wishlist, or if its title and author match a book in the Grimmory library. Other Amazon stores (.co.uk, .ca, …) are skipped.</p>
+
+{% if error %}<p class="status-error">{{ error }}</p>{% endif %}
+
+<form method="post" action="/api/reddit" class="add-form reddit-form">
+  <label>Reddit post URL
+    <input type="url" name="url" required placeholder="https://www.reddit.com/r/ebookdeals/comments/...">
+  </label>
+  <label>Page source (optional)
+    <textarea name="pasted" rows="3" placeholder="Only needed if Reddit refuses the fetch. Paste the page source (Ctrl+U, then select all) or the post's markdown. Text copied off the page loses its links."></textarea>
+  </label>
+  <button type="submit" class="primary">Add post</button>
+</form>
+
+{% if not posts %}
+  <p class="empty">No Reddit posts yet.</p>
+{% endif %}
+
+{% for p in posts %}
+<section class="reddit-post">
+  <h3><a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title or p.url }}</a></h3>
+
+  {% if p.active %}
+    <p class="status-block owned-running">
+      {% if p.status == 'queued' %}Waiting for another post to finish…
+      {% elif p.status == 'fetching' %}Reading the post…
+      {% else %}Looking up titles: {{ p.progress_done }}/{{ p.progress_total }}{% endif %}
+    </p>
+  {% elif p.status == 'error' %}
+    <p class="status-error">{{ p.error }}</p>
+  {% elif p.error %}
+    <p class="status-block owned-running">{{ p.error }}</p>
+  {% endif %}
+
+  <p class="hint">
+    {% if p.total %}{{ p.total }} amazon.com book{{ '' if p.total == 1 else 's' }}: <strong>{{ p.not_owned|length }} not owned</strong>, {{ p.owned|length }} owned{% if p.unknown %}, {{ p.unknown|length }} unverified{% endif %}.{% endif %}
+    {% if p.links_other %}{{ p.links_other }} link{{ '' if p.links_other == 1 else 's' }} to other Amazon stores skipped.{% endif %}
+    {% if p.links_unresolved %}{{ p.links_unresolved }} short link{{ '' if p.links_unresolved == 1 else 's' }} could not be followed.{% endif %}
+    Added {{ p.added_at[:16]|replace('T', ' ') }}{% if p.checked_at %}, checked {{ p.checked_at[:16]|replace('T', ' ') }}{% endif %}.
+  </p>
+  <div class="post-actions">
+    <form method="post" action="/api/reddit/{{ p.id }}/refresh">
+      <button type="submit"{% if p.active %} disabled{% endif %}>Refresh</button>
+    </form>
+    <form method="post" action="/api/reddit/{{ p.id }}/delete">
+      <button type="submit" class="danger">Remove</button>
+    </form>
+  </div>
+
+  {% set listed = p.not_owned + p.unknown %}
+  {% if listed %}
+  <table>
+    <thead><tr><th>Title</th><th>Author</th><th>In the post</th></tr></thead>
+    <tbody>
+    {% for b in listed %}
+      <tr>
+        <td><a href="{{ b.amazon_url }}" target="_blank" rel="noopener">{{ b.title or b.asin }}</a>{% if b.owned is none %} <span class="unverified-tag" title="{{ b.owned_reason }}{% if b.note %}. {{ b.note }}{% endif %}">Unverified</span>{% endif %}</td>
+        <td>{{ b.author or '—' }}</td>
+        <td class="hint">{{ b.context or '' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% elif p.total %}
+    <p class="empty">You own every book in this post.</p>
+  {% endif %}
+
+  {% if p.owned %}
+  <details>
+    <summary class="hint">Owned ({{ p.owned|length }})</summary>
+    <table>
+      <thead><tr><th>Title</th><th>Author</th><th>Why it counts as owned</th></tr></thead>
+      <tbody>
+      {% for b in p.owned %}
+        <tr>
+          <td><a href="{{ b.amazon_url }}" target="_blank" rel="noopener">{{ b.title or b.asin }}</a></td>
+          <td>{{ b.author or '—' }}</td>
+          <td class="hint">{{ b.owned_reason }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

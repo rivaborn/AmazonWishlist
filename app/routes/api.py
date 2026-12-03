@@ -1,11 +1,12 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from .. import config, deals_db, services, settings
+from .. import config, deals_db, reddit, services, settings
 
 router = APIRouter(prefix="/api")
 _executor = ThreadPoolExecutor(max_workers=1)
@@ -35,6 +36,33 @@ def add_wishlist(url: str = Form(...), label: Optional[str] = Form(None)):
 def delete_wishlist(wishlist_id: int):
     services.remove_wishlist(wishlist_id)
     return RedirectResponse(url="/wishlists", status_code=303)
+
+
+@router.post("/reddit", dependencies=[Depends(_require_primary)])
+def add_reddit_post(url: str = Form(...), pasted: Optional[str] = Form(None)):
+    """Add (or re-check) a Reddit post; processing runs in the background and
+    the Reddit tab refreshes itself until it finishes. `pasted` is the post or
+    page copied by hand, for when Reddit refuses the server's fetch."""
+    try:
+        post_id = reddit.add_post(url, pasted)
+    except ValueError as e:
+        return RedirectResponse(url="/reddit?error=" + quote(str(e)), status_code=303)
+    reddit.start(post_id)
+    return RedirectResponse(url="/reddit", status_code=303)
+
+
+@router.post("/reddit/{post_id}/refresh", dependencies=[Depends(_require_primary)])
+def refresh_reddit_post(post_id: int):
+    if not reddit.requeue(post_id):
+        raise HTTPException(404, f"unknown reddit post: {post_id}")
+    reddit.start(post_id)
+    return RedirectResponse(url="/reddit", status_code=303)
+
+
+@router.post("/reddit/{post_id}/delete", dependencies=[Depends(_require_primary)])
+def delete_reddit_post(post_id: int):
+    reddit.delete_post(post_id)
+    return RedirectResponse(url="/reddit", status_code=303)
 
 
 @router.post("/scrape/run", dependencies=[Depends(_require_primary)])

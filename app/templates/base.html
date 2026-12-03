@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Wishlist Tracker{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css">
+  {% block head %}{% endblock %}
   {# The wordmark's mark as the tab icon: a blue square with a red circle over
      it, inline so it costs no request (and stops the /favicon.ico 404).
      A data URI cannot read a CSS custom property, so --blue and --red are
@@ -33,6 +34,7 @@
   <nav>
     <a href="/deals" class="{{ 'active' if active == 'deals' }}">Deals</a>
     <a href="/bookbub-deals" class="{{ 'active' if active == 'bookbub' }}">BookBub Deals</a>
+    {% if not readonly %}<a href="/reddit" class="{{ 'active' if active == 'reddit' }}">Reddit</a>{% endif %}
     <a href="/books" class="{{ 'active' if active == 'books' }}">All Books</a>
     <a href="/no-price" class="{{ 'active' if active == 'no_price' }}">No Price</a>
     <a href="/price-drops" class="{{ 'active' if active == 'price_drops' }}">Price Drops</a>

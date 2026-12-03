@@ -48,6 +48,37 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- The Reddit tab (app/reddit.py): posts the user added and the amazon.com
+-- books found in each. Primary-only and NOT mirrored (sync.export_catalog names
+-- its tables explicitly). Ownership is not stored: it is decided at read time.
+CREATE TABLE IF NOT EXISTS reddit_post (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    url              TEXT    NOT NULL UNIQUE,
+    title            TEXT,
+    added_at         TEXT    NOT NULL,
+    checked_at       TEXT,
+    status           TEXT    NOT NULL DEFAULT 'queued',  -- queued|fetching|resolving|done|error
+    progress_done    INTEGER NOT NULL DEFAULT 0,
+    progress_total   INTEGER NOT NULL DEFAULT 0,
+    error            TEXT,
+    pasted_text      TEXT,                                -- used instead of fetching Reddit
+    links_other      INTEGER,                             -- other Amazon storefronts, skipped
+    links_unresolved INTEGER                              -- short links that did not resolve
+);
+
+CREATE TABLE IF NOT EXISTS reddit_book (
+    post_id   INTEGER NOT NULL REFERENCES reddit_post(id) ON DELETE CASCADE,
+    asin      TEXT    NOT NULL,
+    position  INTEGER NOT NULL,
+    link_url  TEXT,
+    context   TEXT,                                       -- text around the link in the post
+    title     TEXT,
+    author    TEXT,
+    source    TEXT,                                       -- wishlist|bookbub|amazon|link|none
+    note      TEXT,
+    PRIMARY KEY (post_id, asin)
+);
 """
 
 

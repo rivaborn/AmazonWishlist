@@ -52,6 +52,14 @@ REQUEST_DELAY_MIN = float(os.environ.get("WISHLIST_DELAY_MIN", "4.0"))
 REQUEST_DELAY_MAX = float(os.environ.get("WISHLIST_DELAY_MAX", "9.0"))
 REQUEST_TIMEOUT = float(os.environ.get("WISHLIST_TIMEOUT", "20"))
 
+# The Reddit tab (app/reddit.py) reads a post's public `.json`. Reddit asks API
+# clients for a descriptive User-Agent and throttles browser-looking ones that
+# hit the JSON endpoints, so this is NOT USER_AGENT. Generic on purpose: it names
+# the software, never the operator.
+REDDIT_USER_AGENT = os.environ.get(
+    "WISHLIST_REDDIT_USER_AGENT", "python:self-hosted-wishlist-tracker:1.0"
+)
+
 # ---------- Pagination bounds (see scraper._paginate_bounds) ----------
 
 # Hard cap on pages fetched for a single wishlist. Reaching it means we stopped

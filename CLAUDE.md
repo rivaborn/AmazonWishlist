@@ -114,6 +114,17 @@ The page views (`deals`, `all_books_by_price`, `no_price_books`, `price_drop_his
 
 **BookBub deal categories** (`app/categorize.py`) are decided in two places on purpose: the verify pass runs **inside the `wlvpn` netns**, where the LAN (and so the LLM gateway) is unreachable, so it only stores the raw Amazon list (`deal.amazon_categories`) and applies the pure keyword rules (`classify_from_amazon`); anything undecided stays NULL and the **host-side** `scripts/classify_deals.py` (run by `scripts/finish_deals.py`, step 3 of `bookbub_daily.py`) retries with the LLM fallback. The same split applies to prices: the verify pass calls `read_page(defer_llm=True)` and **never calls the LLM** (a call from the netns would hang to `LLM_TIMEOUT`); a selector miss parks the page text in `deal.llm_pending_text` and `finish_deals.py` resolves it on the host after the verify unit (and its tunnel) has stopped. Keep `classify_from_amazon` network-free. **"Unlikely" is a tag, not a category**: `categorize.UNLIKELY_RULES` (billionaire / mafia / collection — the user adds criteria over time) is matched at *read time* in the `/bookbub-deals` route over the stored title, description and Amazon categories, so a book keeps its genre and also shows the tag, `?category=Unlikely` filters on the tag, and a rule edit applies on the next page load with nothing stored, mirrored or reclassified. Rule order matters (first match wins — a specific phrase must sit above the generic word it contains); after changing rules, `classify_deals.py --reclassify` re-decides from the stored lists with no Amazon traffic.
 
+### Reddit tab (`app/reddit.py`)
+
+Add a Reddit post and the app lists the amazon.com books it links that the user does not own. Four rules:
+
+- **Ownership is decided at read time** (`list_posts` → `ownership`): the wishlist `purchased` flag by ASIN, then `deals_db._is_owned` against `grimmory.db` (index cached by file mtime). Only title, author and their source are stored, so never add an `owned` column; it would go stale on the next Grimmory update.
+- **Amazon is the last resort for metadata.** `_known_metadata` tries the wishlist `book` table, earlier Reddit lookups and BookBub `deal` rows before any request. Product-page fetches are jittered by `REQUEST_DELAY_MIN..MAX`, and the first `_classify_block_page` hit stops Amazon requests for the rest of that run. Short links (`amzn.to`, `a.co`) are resolved from the redirect `Location` header only; the Amazon page is never loaded.
+- **The context comes from the line above.** r/ebookdeals writes `Title by Author on 1984-05-01` and puts the store buttons `(Amazon) (Apple) (B&N)…` on the next line. `_contexts` and `_anchor_context` skip store-only text (`_is_generic`) and fall back to the nearest preceding real line; `guess_from_context` parses it when Amazon cannot be asked.
+- **Never clobber, again:** a re-fetch that yields no links marks the post `error` and keeps its `reddit_book` rows. A successful one replaces them in one transaction.
+
+Primary-only (the route 403s on a mirror and the nav hides the tab) because it sends requests to Amazon. The tables are not in the sync payload. Reddit may refuse the server, so the form also takes pasted page source; that paste is used instead of a fetch from then on.
+
 ### UI: the Bauhaus Geometric design system (`app/static/style.css`)
 
 One stylesheet, no build step, no framework. It opens with a `:root` token block

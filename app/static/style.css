@@ -285,7 +285,7 @@ button:disabled:hover, button.primary:disabled:hover { background: var(--paper);
 /* ==========================================================================
    Inputs — 48px, 2px black border, no radius, 3px blue focus outline
    ========================================================================== */
-input, select {
+input, select, textarea {
   min-height: var(--control-h);
   padding: 0 var(--sp-2);
   background: var(--paper);
@@ -295,7 +295,7 @@ input, select {
   font-family: var(--font-sans);
   font-size: var(--fs-base);
 }
-input:focus, select:focus {
+input:focus, select:focus, textarea:focus {
   outline: var(--rule-mid) solid var(--info);
   outline-offset: 0;
 }
@@ -331,6 +331,31 @@ input[type="checkbox"] {
 
 /* The BookBub control strip (per-page / rating / sizes) is a row of small
    labelled selects inside a paragraph, so it stays inline. */
+/* The Reddit tab's add form: the URL and the paste box take the row's width
+   (the paste box is a block of text, not a one-line control). */
+.reddit-form label { flex: 1 1 var(--panel-w); }
+.reddit-form textarea {
+  padding: var(--sp-1) var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  resize: vertical;
+}
+
+/* One block per Reddit post, separated by a heavy rule; its Refresh/Remove
+   buttons sit side by side. */
+.reddit-post {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: var(--rule-heavy) solid var(--ink);
+}
+.reddit-post details { margin-top: var(--sp-2); }
+.reddit-post summary { cursor: pointer; font-weight: var(--w-bold); }
+.post-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+
 .per-page, .show-hidden {
   display: inline-flex;
   align-items: center;
@@ -416,7 +441,7 @@ td.stale::before {
 }
 td.stale::before { background: var(--warning); }
 
-.stale-badge {
+.stale-badge, .unverified-tag {
   display: inline-block;
   margin-left: var(--sp-1);
   padding: 0 var(--sp-1);

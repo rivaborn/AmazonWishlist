@@ -31,6 +31,10 @@ async def lifespan(app: FastAPI):
         # by an OS library upgrade), pick up where it left off instead of waiting
         # for the next daily cron and leaving some wishlists on stale data.
         resume_if_interrupted()
+        # Reddit posts a restart caught mid-lookup go back on the queue.
+        from .reddit import resume_pending
+
+        resume_pending()
     try:
         yield
     finally:

@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from .. import categorize, config, deals_db, services, settings, sync
+from .. import categorize, config, deals_db, reddit, services, settings, sync
 from ..pagination import DEFAULT_PER_PAGE, PER_PAGE_MAX, PER_PAGE_MIN, paginate
 
 router = APIRouter()
@@ -355,6 +355,29 @@ def settings_page(request: Request):
                 "active": "settings",
             }
         ),
+    )
+
+
+@router.get("/reddit")
+def reddit_page(request: Request, error: str = ""):
+    """Reddit posts the user added, each with the amazon.com books it links
+    that the user does not own (app/reddit.py). Primary-only like Settings:
+    resolving a post's titles sends requests to Amazon, which a mirror never
+    does, and the tables are not part of the mirror payload."""
+    if config.is_secondary():
+        raise HTTPException(
+            403, "the Reddit tab lives on the primary; this mirror is read-only"
+        )
+    posts = reddit.list_posts()
+    return templates.TemplateResponse(
+        request,
+        "reddit.html",
+        _ctx({
+            "posts": posts,
+            "any_active": any(p["active"] for p in posts),
+            "error": error[:300],
+            "active": "reddit",
+        }),
     )
 
 
