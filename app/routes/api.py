@@ -39,10 +39,11 @@ def delete_wishlist(wishlist_id: int):
 
 
 @router.post("/reddit", dependencies=[Depends(_require_primary)])
-def add_reddit_post(url: str = Form(...), pasted: Optional[str] = Form(None)):
+def add_reddit_post(url: Optional[str] = Form(None), pasted: Optional[str] = Form(None)):
     """Add (or re-check) a Reddit post; processing runs in the background and
-    the Reddit tab refreshes itself until it finishes. `pasted` is the post or
-    page copied by hand, for when Reddit refuses the server's fetch."""
+    the Reddit tab refreshes itself until it finishes. Either field is enough:
+    `url` is fetched, `pasted` (a page source copied by hand) is read as is,
+    and with both the two are read together."""
     try:
         post_id = reddit.add_post(url, pasted)
     except ValueError as e:

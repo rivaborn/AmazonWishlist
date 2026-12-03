@@ -3,16 +3,16 @@
 {% block head %}{% if any_active %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
 {% block content %}
 <h2>Reddit</h2>
-<p class="hint">Add a Reddit post, such as an r/ebookdeals list. Every amazon.com link in the post and its comments is collected, and the books you do not own are listed below. You own a book if it is ticked Purchased on a wishlist, or if its title and author match a book in the Grimmory library. Other Amazon stores (.co.uk, .ca, …) are skipped.</p>
+<p class="hint">Add a Reddit post, such as an r/ebookdeals list, by its link, by its page source, or both. A link is fetched from Reddit; a page source (Ctrl+U on the post, then copy all) is read as pasted, which works when Reddit refuses the server; with both, the two are read together. Every amazon.com link in the post and its comments is collected, and the books you do not own are listed below. You own a book if it is ticked Purchased on a wishlist, or if its title and author match a book in the Grimmory library. Other Amazon stores (.co.uk, .ca, …) are skipped.</p>
 
 {% if error %}<p class="status-error">{{ error }}</p>{% endif %}
 
 <form method="post" action="/api/reddit" class="add-form reddit-form">
-  <label>Reddit post URL
-    <input type="url" name="url" required placeholder="https://www.reddit.com/r/ebookdeals/comments/...">
+  <label>Reddit post link
+    <input type="url" name="url" placeholder="https://www.reddit.com/r/ebookdeals/comments/...">
   </label>
-  <label>Page source (optional)
-    <textarea name="pasted" rows="3" placeholder="Only needed if Reddit refuses the fetch. Paste the page source (Ctrl+U, then select all) or the post's markdown. Text copied off the page loses its links."></textarea>
+  <label>and/or page source
+    <textarea name="pasted" rows="3" placeholder="The page source (Ctrl+U, then select all) or the post's markdown. Text copied off the page itself loses its links."></textarea>
   </label>
   <button type="submit" class="primary">Add post</button>
 </form>
@@ -23,7 +23,11 @@
 
 {% for p in posts %}
 <section class="reddit-post">
+  {% if p.url.startswith('pasted:') %}
+  <h3>{{ p.title or 'Pasted post' }}</h3>
+  {% else %}
   <h3><a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title or p.url }}</a></h3>
+  {% endif %}
 
   {% if p.active %}
     <p class="status-block owned-running">

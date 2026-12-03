@@ -820,7 +820,37 @@ def _check_reddit() -> None:
     h = reddit.extract_links(html).links
     assert [(l.asin, reddit.guess_from_context(l.context)) for l in h] == [
         ("B0RDTHTML1", ("Some Title", "Jane Doe"))], h
-    print("reddit: links found under 'Title by Author' rows, markdown and HTML")
+    # The live r/ebookdeals post links every book by ISBN SEARCH, not /dp/,
+    # and writes co-authors as two adjacent links.
+    isbn_md = ("Left Hand of Destiny by [J.G. Hertzler](https://x.com/a) "
+               "[Jeffrey Lang](https://x.com/b) on 2003-04-10\n\n"
+               "([Amazon](https://smile.amazon.com/s?k=9780743423281)) "
+               "([Apple](https://books.apple.com/us/book/isbn9780743423281))\n"
+               "a search for words https://www.amazon.com/s?k=star+trek\n")
+    il = reddit.extract_links(isbn_md).links
+    assert [(l.asin, l.isbn) for l in il] == [("9780743423281", True)], il
+    assert reddit.guess_from_context(il[0].context) == (
+        "Left Hand of Destiny", "J.G. Hertzler, Jeffrey Lang"), il[0].context
+    ih = reddit.extract_links(
+        '<p>Some Book by <a href="https://x.com/a">Ann One</a> '
+        '<a href="https://x.com/b">Bob Two</a> on 2001-01-01</p>'
+        '<p>(<a href="https://smile.amazon.com/s?k=9780743419673">Amazon</a>)</p>').links
+    assert reddit.guess_from_context(ih[0].context) == ("Some Book", "Ann One, Bob Two"), ih
+    assert reddit.isbn13_to_10("9780743419673") == "0743419677"
+    assert reddit.isbn13_to_10("9791234567896") is None
+    assert reddit.author_names("A One and B Two") == ["A One and B Two", "A One", "B Two"]
+    # The post's ISBN row and a comment's Kindle link to the same book merge,
+    # keeping the post's position and the real ASIN.
+    merged = reddit._merge_same_books([
+        (1, "9780743419673", 0, "s", "c", "Star Trek: 16 The Final Reflection",
+         "John M. Ford", "link", None),
+        (1, "B000FC0T4K", 1, "u", "c", "Q-in-Law", "Peter David", "link", None),
+        (1, "B000FC0OH2", 2, "dp", "c", "The Final Reflection", "John M. Ford",
+         "amazon", None)])
+    assert [(r[1], r[2], r[7]) for r in merged] == [
+        ("B000FC0OH2", 0, "amazon"), ("B000FC0T4K", 1, "link")], merged
+    print("reddit: links found under 'Title by Author' rows, markdown and HTML; "
+          "ISBN search links and co-authors too")
 
     payload = [
         {"data": {"children": [{"data": {"title": "Deals", "selftext": "body"}}]}},
@@ -881,6 +911,51 @@ def _check_reddit() -> None:
                             sleep=lambda s: None)
         post = reddit.list_posts()[0]
         assert post["status"] == "error" and post["total"] == 4, post
+
+        # Link OR source, or both together.
+        src = ('<html><head><title>Reddit - The heart of the internet</title></head><body>'
+               '<div id="canonical-url-updater" value="https://www.reddit.com/r/ebookdeals/'
+               'comments/src999/pasted_deals/"></div>'
+               '<shreddit-post post-title="Pasted Deals" permalink="/r/ebookdeals/comments/'
+               'src999/pasted_deals/"></shreddit-post>'
+               '<p><a href="https://www.amazon.com/dp/B0RDTSRC01">Source Book by S Author</a></p>'
+               '</body></html>')
+        try:
+            reddit.add_post("", "  ")
+            raise AssertionError("a post with neither link nor source was accepted")
+        except ValueError:
+            pass
+        sid = reddit.add_post("", src)    # source only: keyed by the URL it names
+        assert reddit.add_post("https://www.reddit.com/r/ebookdeals/comments/src999/x/".replace(
+            "/x/", "/pasted_deals/"), None) == sid
+        fetched_urls = []
+
+        def fetch_both(url):
+            fetched_urls.append(url)
+            return "Fetched Deals", "[Fetched Book by F Author](https://www.amazon.com/dp/B0RDTSRC02)"
+
+        reddit.process_post(sid, fetch=fetch_both, resolve_short=lambda u: None,
+                            amazon=fake_amazon, sleep=lambda s: None)
+        both = [p for p in reddit.list_posts() if p["id"] == sid][0]
+        got = sorted(b["asin"] for b in both["not_owned"] + both["unknown"] + both["owned"])
+        assert got == ["B0RDTSRC01", "B0RDTSRC02"] and fetched_urls, (got, fetched_urls)
+        # Reddit refusing the fetch does not sink a post that has a source too.
+        reddit.requeue(sid)
+
+        def refuse(url):
+            raise reddit.RedditError("Reddit refused the request (HTTP 403)")
+
+        reddit.process_post(sid, fetch=refuse, resolve_short=lambda u: None,
+                            amazon=fake_amazon, sleep=lambda s: None)
+        both = [p for p in reddit.list_posts() if p["id"] == sid][0]
+        assert both["status"] == "done" and "pasted source only" in both["error"], both
+        assert reddit.pasted_title(src) == "Pasted Deals"
+        # A paste that names no post is still accepted, and never fetched.
+        nid = reddit.add_post(None, "[Loose Book by L Author](https://www.amazon.com/dp/B0RDTSRC03)")
+        reddit.process_post(nid, fetch=refuse, resolve_short=lambda u: None,
+                            amazon=fake_amazon, sleep=lambda s: None)
+        loose = [p for p in reddit.list_posts() if p["id"] == nid][0]
+        assert loose["url"].startswith("pasted:") and loose["status"] == "done", loose
     finally:
         config.GRIMMORY_DB, config.DEALS_DB = prev
     print("reddit: pipeline resolves cheap sources first, ownership at read time, "

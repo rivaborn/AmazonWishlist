@@ -33,6 +33,7 @@ primary-only because resolving titles sends requests to Amazon.
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import logging
 import random
@@ -43,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 from selectolax.parser import HTMLParser
@@ -107,6 +108,42 @@ def _is_other_amazon(host: str) -> bool:
     return "amazon" in labels and not _is_amazon_com(host)
 
 
+# An ISBN in an Amazon SEARCH link ("smile.amazon.com/s?k=9780743419673"):
+# r/ebookdeals links every book that way rather than to a product page.
+_ISBN13_RE = re.compile(r"^97[89]\d{10}$")
+_ISBN10_RE = re.compile(r"^\d{9}[\dX]$")
+
+
+def isbn_from_url(url: str) -> Optional[str]:
+    """The ISBN an amazon.com search URL looks up, else None. An ISBN-13 is
+    returned as is (it stands in for the ASIN); an ISBN-10 is a valid ASIN
+    already. Anything else searched for is not one book, so it is ignored."""
+    host = _host(url)
+    if not _is_amazon_com(host):
+        return None
+    parts = urlsplit(url)
+    if not re.match(r"^/s(?:/|$)", parts.path or ""):
+        return None
+    q = parse_qs(parts.query)
+    term = ((q.get("k") or q.get("field-keywords") or [""])[0]).replace("-", "").strip().upper()
+    if _ISBN13_RE.match(term) or _ISBN10_RE.match(term):
+        return term
+    return None
+
+
+def is_isbn13(ident: str) -> bool:
+    return bool(_ISBN13_RE.match(ident or ""))
+
+
+def isbn13_to_10(isbn: str) -> Optional[str]:
+    """The ISBN-10 (= print-edition ASIN) of a 978 ISBN-13, else None."""
+    if not isbn or not isbn.startswith("978") or len(isbn) != 13:
+        return None
+    core = isbn[3:12]
+    check = (11 - sum((10 - i) * int(d) for i, d in enumerate(core)) % 11) % 11
+    return core + ("X" if check == 10 else str(check))
+
+
 def asin_from_url(url: str) -> Optional[str]:
     """The ASIN of an amazon.com / amzn.com product URL, else None."""
     host = _host(url)
@@ -126,6 +163,7 @@ class FoundLink:
     url: str
     context: str                 # link text, or the line the URL sat on
     short: bool = False
+    isbn: bool = False           # asin holds an ISBN from a search link
 
 
 @dataclass
@@ -197,8 +235,10 @@ def _contexts(text: str) -> dict:
                 last_text = plain[:300]
             continue
         labels = {_clean_url(m.group(2)): _md_label(m) for m in _MD_LINK_RE.finditer(line)}
-        bare = _MD_LINK_RE.sub(lambda m: " " + _md_label(m) + " ", line)
-        bare = _strip_markdown(_URL_RE.sub(" ", bare))
+        # Side-by-side links are co-authors: keep them apart (see _node_text).
+        bare = re.sub(r"\)(\s+)\[", r"), [", line)
+        bare = _MD_LINK_RE.sub(lambda m: " " + _md_label(m) + " ", bare)
+        bare = re.sub(r"\s+,", ",", _strip_markdown(_URL_RE.sub(" ", bare)))
         if _is_generic(bare):
             bare = ""
         for u in urls:
@@ -215,7 +255,27 @@ _BLOCK_TAGS = {"p", "li", "div", "td", "h1", "h2", "h3", "h4", "h5", "h6",
 
 
 def _node_text(node) -> str:
-    return _strip_markdown(node.text(separator=" ") or "") if node is not None else ""
+    """The node's text, with a comma between two links that sit side by side
+    ("by <a>J.G. Hertzler</a> <a>Jeffrey Lang</a>"): co-authors are written
+    that way, and run together they match no one."""
+    if node is None:
+        return ""
+    parts: list = []
+    prev_a = False
+    child = node.child
+    if child is None or node.tag == "a":
+        return _strip_markdown(node.text(separator=" ") or "")
+    while child is not None:
+        txt = child.text(separator=" ") or ""
+        if child.tag == "a":
+            if prev_a:
+                parts.append(",")
+            prev_a = True
+        elif txt.strip():
+            prev_a = False
+        parts.append(txt)
+        child = child.next
+    return re.sub(r"\s+,", ",", _strip_markdown(" ".join(parts)))
 
 
 def _anchor_context(a) -> str:
@@ -271,6 +331,25 @@ def _candidate_urls(url: str) -> list:
     return found
 
 
+def _extract_all(texts: list) -> Extraction:
+    """extract_links over each text (a pasted page and a fetched post are
+    different formats, so each is read on its own), merged by ASIN."""
+    out = Extraction()
+    seen: dict = {}
+    for text in texts:
+        ex = extract_links(text)
+        out.other_store += ex.other_store
+        for link in ex.links:
+            key = link.asin or ("short:" + link.url)
+            if key in seen:
+                if link.context and not seen[key].context:
+                    seen[key].context = link.context
+                continue
+            seen[key] = link
+            out.links.append(link)
+    return out
+
+
 def extract_links(text: str) -> Extraction:
     """Every Amazon link in ``text`` (markdown, plain text or pasted HTML),
     unique by ASIN (short links by URL), first occurrence first. Pure."""
@@ -304,7 +383,9 @@ def extract_links(text: str) -> Extraction:
             if not host:
                 continue
             asin = asin_from_url(url)
-            if asin:
+            isbn = None if asin else isbn_from_url(url)
+            if asin or isbn:
+                asin = asin or isbn
                 key = asin
             elif host in _SHORT_HOSTS:
                 key = "short:" + url
@@ -319,7 +400,7 @@ def extract_links(text: str) -> Extraction:
                     seen[key].context = label
                 continue
             seen[key] = FoundLink(asin=asin, url=url, context=label,
-                                  short=asin is None)
+                                  short=asin is None, isbn=bool(isbn))
             out.links.append(seen[key])
     return out
 
@@ -344,6 +425,11 @@ def normalise_post_url(url: str) -> str:
     path = parts.path.rstrip("/")
     if not path:
         raise ValueError("the link has no post path")
+    # One key per post whether or not the title slug is on the end, so a post
+    # added by link and again by its page source is the same row.
+    m = re.match(r"^(/r/[^/]+/comments/[a-z0-9]+)(?:/|$)", path, re.IGNORECASE)
+    if m:
+        path = m.group(1)
     return f"https://{host}{path}/"
 
 
@@ -415,14 +501,59 @@ def fetch_post(post_url: str, *, client: Optional[httpx.Client] = None) -> tuple
     return title, "\n\n".join(t for t in texts if t)
 
 
+_TITLE_PATTERNS = (
+    r'\bpost-title="([^"]+)"',                        # <shreddit-post post-title=...>
+    r'<shreddit-title\s+title="([^"]+)"',             # "Post : r/sub"
+    r'property="og:title"\s+content="([^"]+)"',
+    r"<title[^>]*>(.*?)</title>",                     # "Post : r/sub" (old Reddit)
+)
+_GENERIC_TITLE_RE = re.compile(r"^reddit\b.*heart of the internet$|^reddit$", re.IGNORECASE)
+
+
 def pasted_title(text: str) -> Optional[str]:
-    """The post title from a pasted page source's <title> ("Post : r/sub")."""
-    m = re.search(r"<title[^>]*>(.*?)</title>", text or "", re.IGNORECASE | re.DOTALL)
-    if not m:
-        return None
-    t = re.sub(r"\s+", " ", html_lib.unescape(m.group(1))).strip()
-    t = re.sub(r"\s*:\s*r/\w+\s*$", "", t)
-    return t[:300] or None
+    """The post title from a pasted page source. New Reddit's <title> is the
+    site slogan, so the post element's own attributes are tried first."""
+    for pat in _TITLE_PATTERNS:
+        m = re.search(pat, text or "", re.IGNORECASE | re.DOTALL)
+        if not m:
+            continue
+        t = re.sub(r"\s+", " ", html_lib.unescape(m.group(1))).strip()
+        t = re.sub(r"\s*:\s*r/\w+\s*$", "", t)
+        if t and not _GENERIC_TITLE_RE.match(t):
+            return t[:300]
+    return None
+
+
+_CANONICAL_PATTERNS = (
+    r'canonical-url-updater"\s+value="([^"]+)"',
+    r'<link[^>]+rel="canonical"[^>]+href="([^"]+)"',
+    r'property="og:url"\s+content="([^"]+)"',
+    r'<shreddit-post\b[^>]*?\bpermalink="([^"]+)"',
+)
+
+
+def post_url_from_source(text: str) -> Optional[str]:
+    """The post's own URL, read from a pasted page source; None when the
+    paste does not say (copied markdown, a fragment)."""
+    for pat in _CANONICAL_PATTERNS:
+        m = re.search(pat, text or "", re.IGNORECASE)
+        if not m:
+            continue
+        url = html_lib.unescape(m.group(1))
+        if url.startswith("/"):
+            url = "https://www.reddit.com" + url
+        try:
+            u = normalise_post_url(url)
+        except ValueError:
+            continue
+        if "/comments/" in u:
+            return u
+    return None
+
+
+def is_pasted_key(url: str) -> bool:
+    """A post added from pasted text with no URL to be found in it."""
+    return (url or "").startswith("pasted:")
 
 
 def resolve_short_link(url: str, *, client: Optional[httpx.Client] = None) -> Optional[str]:
@@ -574,11 +705,23 @@ _WORK_LOCK = threading.Lock()   # one post at a time: Amazon requests stay seria
 _ACTIVE = ("queued", "fetching", "resolving")
 
 
-def add_post(url: str, pasted: Optional[str] = None) -> int:
-    """Insert (or re-queue) a post and return its id. Raises ValueError for a
-    URL that is not a Reddit link."""
-    url = normalise_post_url(url)
+def add_post(url: Optional[str], pasted: Optional[str] = None) -> int:
+    """Insert (or re-queue) a post and return its id.
+
+    Either input is enough: a link alone is fetched, a page source alone is
+    read as is, and with both the two are read together. A source alone is
+    keyed by the post URL it names, so adding the same post by link later finds
+    the same row; a paste that names no URL gets a key from its own content.
+    Raises ValueError for neither, or for a link that is not a Reddit link."""
+    url = (url or "").strip()
     pasted = (pasted or "").strip() or None
+    if url:
+        url = normalise_post_url(url)
+    elif pasted:
+        url = post_url_from_source(pasted) or (
+            "pasted:" + hashlib.sha1(pasted.encode("utf-8")).hexdigest()[:16])
+    else:
+        raise ValueError("enter a Reddit post link, paste the page source, or both")
     with connect() as conn:
         row = conn.execute("SELECT id FROM reddit_post WHERE url = ?", (url,)).fetchone()
         if row:
@@ -648,12 +791,23 @@ def _process(post_id, fetch, resolve_short, amazon, sleep) -> None:
         return
     _set(post_id, status="fetching", error=None)
     title = post["title"]
+    texts: list = []
+    fetch_note: Optional[str] = None
     if post["pasted_text"]:
-        text = post["pasted_text"]
-        title = title or pasted_title(text)
-    else:
-        title, text = fetch(post["url"])
-    found = extract_links(text)
+        texts.append(post["pasted_text"])
+        title = title or pasted_title(post["pasted_text"])
+    if not is_pasted_key(post["url"]):
+        try:
+            fetched_title, fetched = fetch(post["url"])
+            title = fetched_title or title
+            texts.append(fetched)
+        except RedditError as e:
+            if not texts:
+                raise
+            # Link and source together: the source alone still answers.
+            fetch_note = f"used the pasted source only ({e})"
+            log.info("reddit post %s: %s", post_id, fetch_note)
+    found = _extract_all(texts)
 
     unresolved = 0
     links: list = []
@@ -697,17 +851,27 @@ def _process(post_id, fetch, resolve_short, amazon, sleep) -> None:
             known = _known_metadata(link.asin)
             if known:
                 t, a, source = known
-            elif blocked is None:
-                if fetched:
-                    sleep(random.uniform(config.REQUEST_DELAY_MIN, config.REQUEST_DELAY_MAX))
-                fetched += 1
-                try:
-                    t, a = amazon(link.asin, client)
-                    source = "amazon" if t else None
-                    if not t:
-                        note = "Amazon page had no title"
-                except AmazonBlocked as e:
-                    blocked = str(e)
+            else:
+                if link.isbn:
+                    # A search link sits under a "Title by Author" line that
+                    # already says which book it is: no request needed.
+                    gt, ga = guess_from_context(link.context)
+                    if gt and ga:
+                        t, a, source = gt, ga, "link"
+                # An ISBN-13 has no product page of its own; its ISBN-10 is the
+                # print edition's ASIN. A 979 ISBN has neither.
+                lookup = (isbn13_to_10(link.asin) if is_isbn13(link.asin) else link.asin)
+                if not (t and a) and lookup and blocked is None:
+                    if fetched:
+                        sleep(random.uniform(config.REQUEST_DELAY_MIN, config.REQUEST_DELAY_MAX))
+                    fetched += 1
+                    try:
+                        t, a = amazon(lookup, client)
+                        source = "amazon" if t else None
+                        if not t:
+                            note = "Amazon page had no title"
+                    except AmazonBlocked as e:
+                        blocked = str(e)
             if not t or not a:
                 gt, ga = guess_from_context(link.context)
                 t = t or gt
@@ -722,6 +886,7 @@ def _process(post_id, fetch, resolve_short, amazon, sleep) -> None:
             _set(post_id, progress_done=i + 1)
     finally:
         client.close()
+    rows = _merge_same_books(rows)
 
     with connect() as conn:
         conn.execute("BEGIN")
@@ -733,13 +898,48 @@ def _process(post_id, fetch, resolve_short, amazon, sleep) -> None:
             conn.execute(
                 "UPDATE reddit_post SET status = ?, error = ?, checked_at = ?, "
                 "links_other = ?, links_unresolved = ? WHERE id = ?",
-                ("done", f"Amazon blocked the title lookups ({blocked}); "
-                 "some books are unverified -- refresh later" if blocked else None,
+                ("done", "; ".join(filter(None, (
+                    f"Amazon blocked the title lookups ({blocked}); some books "
+                    "are unverified -- refresh later" if blocked else None,
+                    fetch_note))) or None,
                  _now(), found.other_store, unresolved, post_id))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+_RANK = {"wishlist": 0, "amazon": 1, "bookbub": 2, "link": 3, "none": 4}
+
+
+def _same_book(a: tuple, b: tuple) -> bool:
+    """Rows (as built in _process) that name the same book: equal author and
+    a title that matches by the library rule, either way round."""
+    ta, aa, tb, ab = a[5], a[6], b[5], b[6]
+    if not (ta and aa and tb and ab):
+        return False
+    idx = deals_db._build_owned_index(
+        [(t, n) for t in title_variants(tb) for n in author_names(ab)[1:] or [ab]])
+    return any(deals_db._is_owned(idx, t, n) for t in title_variants(ta)
+               for n in author_names(aa)[1:] or [aa])
+
+
+def _merge_same_books(rows: list) -> list:
+    """One row per book. A deal post links a book by ISBN search and a comment
+    links the same book's Kindle page: keep the first position, the real ASIN
+    (the purchased check and the product link need it) and the better-sourced
+    title/author."""
+    out: list = []
+    for r in rows:
+        hit = next((i for i, k in enumerate(out) if _same_book(k, r)), None)
+        if hit is None:
+            out.append(r)
+            continue
+        k = out[hit]
+        asin, url = (r[1], r[3]) if is_isbn13(k[1]) and not is_isbn13(r[1]) else (k[1], k[3])
+        meta = r if _RANK.get(r[7], 9) < _RANK.get(k[7], 9) else k
+        out[hit] = (k[0], asin, k[2], url, k[4] or r[4], meta[5], meta[6], meta[7], meta[8])
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -781,9 +981,18 @@ def title_variants(title: str) -> list:
     out = [title]
     if ":" in title:
         tail = re.sub(r"^\s*#?\d+\s+", "", title.rsplit(":", 1)[1]).strip()
-        if len(tail.split()) >= 2 and not _SERIES_WORD_RE.match(tail):
+        if len(deals_db.normalise(tail).split()) >= 2 and not _SERIES_WORD_RE.match(tail):
             out.append(tail)
     return out
+
+
+def author_names(author: Optional[str]) -> list:
+    """The credit as written plus each co-author in it ("A, B", "A and B",
+    "A & B"): the library may file the book under the pair or either one."""
+    if not author:
+        return []
+    names = [author] + [a.strip() for a in re.split(r",|&|\band\b", author) if a.strip()]
+    return list(dict.fromkeys(names))
 
 
 def ownership(asin: str, title: Optional[str], author: Optional[str],
@@ -794,8 +1003,8 @@ def ownership(asin: str, title: Optional[str], author: Optional[str],
     if index is not None and title and author:
         # Amazon credits co-authors together ("J.G. Hertzler, Jeffrey Lang");
         # the library may file the book under the pair or under either one.
-        names = [author] + [a.strip() for a in author.split(",") if a.strip()]
-        if any(deals_db._is_owned(index, t, n) for t in title_variants(title) for n in names):
+        if any(deals_db._is_owned(index, t, n) for t in title_variants(title)
+               for n in author_names(author)):
             return True, "in the Grimmory library"
     if index is None:
         return None, "Grimmory catalog unavailable"
@@ -815,7 +1024,8 @@ def list_posts() -> list:
             "SELECT * FROM reddit_book ORDER BY post_id, position")]
     by_post: dict = {}
     for b in books:
-        b["amazon_url"] = f"https://www.amazon.com/dp/{b['asin']}"
+        b["amazon_url"] = (f"https://www.amazon.com/s?k={b['asin']}" if is_isbn13(b["asin"])
+                           else f"https://www.amazon.com/dp/{b['asin']}")
         b["owned"], b["owned_reason"] = ownership(b["asin"], b["title"], b["author"],
                                                   purchased, index)
         by_post.setdefault(b["post_id"], []).append(b)
